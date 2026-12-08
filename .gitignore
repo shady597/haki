@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.env
+
+# Qdrant embedded storage
+qdrant_local/
+
+# Node / Expo
+node_modules/
+dist/
+.expo/
+*.log

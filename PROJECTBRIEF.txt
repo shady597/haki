@@ -1,0 +1,672 @@
+# Project: Public Documents RAG App
+
+## What It Does
+
+A web + mobile app that lets users ask natural-language questions about
+public documents (US Constitution, Bill of Rights, Declaration of
+Independence, etc.) and get grounded answers with source citations.
+
+## Tech Stack
+
+| Layer | Choice | Notes |
+|-------|--------|-------|
+| Frontend | React Native (Expo) | Same codebase for web + iOS/Android |
+| Backend | FastAPI (Python 3.11+) | Single service, no Docker |
+| Vector DB | Qdrant Cloud (free tier) | 1M vectors, 4 GB; embedded mode for local dev |
+| Embeddings | OpenAI `text-embedding-3-small` (1536-dim) | |
+| LLM | OpenAI `gpt-4o-mini` | |
+| Chunking | `llama_index` SentenceSplitter (512 tokens, 50 overlap) | |
+| Deploy | Render (backend + static frontend) via GitHub remote | |
+| Inngest | **Not used** (revisit if batch ingestion or scheduled re-indexing needed) | |
+
+## Key Decisions
+
+- **No Docker** anywhere (local or prod).
+- **No Inngest** — the query path is a single synchronous request (2–10s).
+  Add Inngest later only if we need durable multi-step ingestion of large
+  corpora or scheduled re-embedding.
+- **Qdrant**: embedded (`path="./qdrant_local"`) for local dev, Cloud URL
+  for Render. Same code, switched by env var presence.
+- **Frontend deploy**: `npx expo export --platform web` → static `dist/`
+  served by Render Static Site.
+- **Ingestion**: one-off `POST /ingest` endpoint, called manually after
+  adding new PDFs to `docs/`.
+
+## Folder Structure
+
+```
+prod-rag/
+├── backend/
+│   ├── main.py              # FastAPI app, CORS, /ask, /ingest, /healthz
+│   ├── rag.py               # Query path: embed → search → generate
+│   ├── ingest.py            # Write path: load PDF → chunk → embed → upsert
+│   ├── requirements.txt
+│   └── Dockerfile           # (unused, kept for reference)
+├── frontend/
+│   ├── app/
+│   │   ├── App.tsx
+│   │   ├── screens/
+│   │   │   ├── Home.tsx     # Question input + answer + sources
+│   │   │   └── Docs.tsx     # List available documents
+│   │   └── api.ts           # fetch wrapper for backend
+│   ├── package.json
+│   └── app.json
+├── qdrant/
+│   └── (local embedded storage, gitignored)
+├── docs/
+│   ├── constitution.pdf
+│   ├── bill_of_rights.pdf
+│   └── declaration.pdf
+├── .gitignore
+└── render.yaml
+```
+
+## Code
+
+### `backend/main.py`
+
+```python
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from rag import embed_query, search_qdrant, generate_answer
+import os
+
+app = FastAPI()
+
+origins = os.getenv("CORS_ORIGINS", "http://localhost:8081").split(",")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class Question(BaseModel):
+    question: str
+
+
+@app.post("/ask")
+async def ask(q: Question):
+    qvec = await embed_query(q.question)
+    hits = await search_qdrant(qvec, top_k=5)
+    context = "\n\n".join(h.payload["text"] for h in hits)
+    answer = await generate_answer(q.question, context)
+    return {
+        "answer": answer,
+        "sources": [h.payload["source"] for h in hits],
+    }
+
+
+@app.post("/ingest")
+async def ingest():
+    from ingest import ingest_all
+    n = ingest_all()
+    return {"chunks_ingested": n}
+
+
+@app.get("/healthz")
+async def health():
+    return {"status": "ok"}
+```
+
+### `backend/rag.py`
+
+```python
+import os
+from qdrant_client import QdrantClient
+from openai import AsyncOpenAI
+
+llm = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+client = QdrantClient(
+    url=os.getenv("QDRANT_URL"),
+    api_key=os.getenv("QDRANT_API_KEY"),
+) if os.getenv("QDRANT_URL") else QdrantClient(path="./qdrant_local")
+
+COLLECTION = "documents"
+
+
+async def embed_query(text: str) -> list[float]:
+    resp = await llm.embeddings.create(
+        model="text-embedding-3-small", input=[text]
+    )
+    return resp.data[0].embedding
+
+
+async def search_qdrant(vec: list[float], top_k: int = 5):
+    return client.search(COLLECTION, vec, limit=top_k).scored_points
+
+
+async def generate_answer(question: str, context: str) -> str:
+    resp = await llm.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {"role": "system", "content": (
+                "Answer the question using ONLY the provided context. "
+                "Cite the source document. If the answer isn't in the "
+                "context, say so."
+            )},
+            {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {question}"},
+        ],
+    )
+    return resp.choices[0].message.content
+```
+
+### `backend/ingest.py`
+
+```python
+import os
+from pathlib import Path
+from qdrant_client import QdrantClient
+from qdrant_client.models import PointStruct, VectorParams, Distance
+from llama_index.readers.file import PDFReader
+from llama_index.node_parser import SentenceSplitter
+from openai import OpenAI
+
+DOCS_DIR = Path(__file__).parent.parent / "docs"
+COLLECTION = "documents"
+
+client = QdrantClient(
+    url=os.getenv("QDRANT_URL"),
+    api_key=os.getenv("QDRANT_API_KEY"),
+) if os.getenv("QDRANT_URL") else QdrantClient(path="./qdrant_local")
+
+llm = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+splitter = SentenceSplitter(chunk_size=512, chunk_overlap=50)
+
+
+def ensure_collection():
+    if not client.collection_exists(COLLECTION):
+        client.create_collection(
+            COLLECTION,
+            VectorParams(size=1536, distance=Distance.COSINE),
+        )
+
+
+def embed(texts: list[str]) -> list[list[float]]:
+    resp = llm.embeddings.create(model="text-embedding-3-small", input=texts)
+    return [d.embedding for d in resp.data]
+
+
+def ingest_file(pdf_path: Path):
+    ensure_collection()
+    doc = PDFReader().load(data=str(pdf_path))
+    nodes = splitter.get_nodes_from_documents(doc)
+
+    points = []
+    for i, node in enumerate(nodes):
+        vec = embed([node.text])[0]
+        points.append(PointStruct(
+            id=f"{pdf_path.stem}_{i}",
+            vector=vec,
+            payload={
+                "text": node.text,
+                "source": pdf_path.name,
+                "chunk_index": i,
+            },
+        ))
+
+    client.upsert(COLLECTION, points)
+    return len(points)
+
+
+def ingest_all():
+    count = 0
+    for f in DOCS_DIR.glob("*.pdf"):
+        n = ingest_file(f)
+        print(f"{f.name}: {n} chunks")
+        count += n
+    return count
+```
+
+### `backend/requirements.txt`
+
+```
+fastapi
+uvicorn[standard]
+qdrant-client
+openai
+llama-index
+llama-index-readers-file
+llama-index-node-parser-sentence
+python-dotenv
+```
+
+### `frontend/app/api.ts`
+
+```typescript
+const API_URL =
+  process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:8000";
+
+export async function askQuestion(question: string) {
+  const res = await fetch(`${API_URL}/ask`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question }),
+  });
+  if (!res.ok) throw new Error(`API error: ${res.status}`);
+  return res.json() as Promise<{ answer: string; sources: string[] }>;
+}
+```
+
+### `frontend/app/screens/Home.tsx`
+
+```tsx
+import { useState } from "react";
+import { View, Text, TextInput, Button, FlatList, ActivityIndicator } from "react-native";
+import { askQuestion } from "../api";
+
+export default function Home() {
+  const [question, setQuestion] = useState("");
+  const [answer, setAnswer] = useState<string | null>(null);
+  const [sources, setSources] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const handleAsk = async () => {
+    if (!question.trim()) return;
+    setLoading(true);
+    setAnswer(null);
+    try {
+      const { answer, sources } = await askQuestion(question);
+      setAnswer(answer);
+      setSources(sources);
+    } catch (e: any) {
+      setAnswer(`Error: ${e.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <View style={{ padding: 16, flex: 1 }}>
+      <Text style={{ fontSize: 22, fontWeight: "bold", marginBottom: 12 }}>
+        Ask the Constitution
+      </Text>
+      <TextInput
+        style={{ borderWidth: 1, padding: 10, marginBottom: 8, borderRadius: 8 }}
+        placeholder="Type a question…"
+        value={question}
+        onChangeText={setQuestion}
+        multiline
+      />
+      <Button title="Ask" onPress={handleAsk} disabled={loading} />
+      {loading && <ActivityIndicator style={{ marginTop: 16 }} />}
+      {answer && (
+        <View style={{ marginTop: 16 }}>
+          <Text style={{ fontSize: 15, lineHeight: 22 }}>{answer}</Text>
+          {sources.length > 0 && (
+            <Text style={{ marginTop: 8, fontSize: 12, color: "#666" }}>
+              Sources: {sources.join(", ")}
+            </Text>
+          )}
+        </View>
+      )}
+    </View>
+  );
+}
+```
+
+### `render.yaml`
+
+```yaml
+services:
+  - type: web
+    name: rag-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        value: "https://rag-frontend.onrender.com"
+
+  - type: static
+    name: rag-frontend
+    rootDir: frontend
+    buildCommand: npx expo export --platform web
+    staticPublishDir: dist
+    envVars:
+      - key: EXPO_PUBLIC_API_URL
+        value: "https://rag-backend.onrender.com"
+```
+
+### `.gitignore`
+
+```
+.venv/
+__pycache__/
+qdrant_local/
+node_modules/
+dist/
+.env
+.expo/
+```
+
+## Local Dev (no Docker)
+
+```bash
+# Terminal 1 — Backend
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+# .env: leave QDRANT_URL empty (embedded mode)
+uvicorn main:app --reload --port 8000
+
+# Terminal 2 — Frontend
+cd frontend
+npm install
+npx expo start --web
+```
+
+First run: `curl -X POST http://localhost:8000/ingest` to load PDFs.
+
+## Deploy
+
+```bash
+git push origin main
+# Render auto-deploys from render.yaml
+# After first deploy: set EXPO_PUBLIC_API_URL on frontend to actual backend URL, rebuild
+```
+
+Then: `curl -X POST https://rag-backend.onrender.com/ingest`
+
+## When to Add Inngest (later)
+
+- Batch-ingesting 50+ documents with per-doc retry
+- Scheduled re-embedding when the embedding model changes
+- Fan-out notifications (e.g., "new doc available")
+
+Architecture would be: Inngest functions in `backend/`, triggered via
+`POST /ingest` → Inngest event → durable step-by-step processing.
+The `/ask` endpoint and frontend stay unchanged.   
+
+   **NEW**
+
+# Documents & Passive Consumption
+
+## Documents to Add
+
+| Tier | Document | Source | Why |
+|------|----------|--------|-----|
+| Core founding | Federalist Papers (#10, #51, #78) | Yale Avalon Project | The "why" behind the Constitution |
+| Core founding | Washington's Farewell Address | National Archives | Political neutrality, foreign policy |
+| Civil rights | Emancipation Proclamation | National Archives | Context for 13th–15th Amendments |
+| Civil rights | Civil Rights Act of 1964 | Congress.gov | Modern legal foundation |
+| Civil rights | Voting Rights Act of 1965 | Congress.gov | Still litigated today |
+| Landmark speeches | Gettysburg Address | National Archives | 272 words, universally known |
+| Landmark speeches | MLK "I Have a Dream" | King Institute | Cultural literacy |
+| Court cases | *Marbury v. Madison* (1803) | Oyez | Judicial review |
+| Court cases | *Brown v. Board* (1954) | Oyez | Desegregation |
+| Court cases | *Miranda v. Arizona* (1966) | Oyez | "You have the right to remain silent" |
+| International | Universal Declaration of Human Rights | UN.org | Global context |
+| International | Magna Carta (1215) | British Library | Origins of rule of law |
+
+All public domain. Available as PDF/text from National Archives, Library of
+Congress, Yale Avalon Project, Oyez, or UN.org.
+
+---
+
+## Passive Consumption Architecture
+
+Most users won't type a question. Give them **something to see** the moment
+they land.
+
+### Tab Layout
+
+```tsx
+// App.tsx
+<Tab.Navigator>
+  <Tab.Screen name="Feed" component={Feed} />       // default — scroll passages
+  <Tab.Screen name="Ask" component={Home} />        // type a question
+  <Tab.Screen name="Docs" component={Docs} />       // browse full documents
+</Tab.Navigator>
+```
+
+**Default tab: Feed.** No blank screen, no "what do you want to ask?" prompt.
+
+### Updated Frontend Structure
+
+```
+frontend/app/
+├── App.tsx
+├── api.ts
+└── screens/
+    ├── Feed.tsx          # NEW — scrollable passages + fact cards
+    ├── Home.tsx          # Ask a question (existing)
+    ├── Docs.tsx          # Browse documents by section
+    └── DocReader.tsx     # NEW — read a full doc chunk-by-chunk
+```
+
+---
+
+## Backend Endpoints (add to `main.py`)
+
+```python
+from datetime import date
+from qdrant_client.models import Filter, FieldCondition, MatchValue
+import hashlib
+
+@app.get("/feed")
+async def feed(limit: int = 10):
+    """Rotate through corpus daily. No LLM call."""
+    today = hashlib.md5(str(date.today()).encode()).hexdigest()
+    offset = int(today[:8], 16) % 1000
+
+    points, _ = client.scroll(COLLECTION, limit=limit, offset=offset, with_payload=True)
+    return [
+        {
+            "text": p.payload["text"],
+            "source": p.payload["source"],
+            "chunk_index": p.payload["chunk_index"],
+            "fact": p.payload.get("fact", ""),
+        }
+        for p in points
+    ]
+
+
+@app.get("/docs")
+async def list_docs():
+    """Return distinct sources + chunk counts."""
+    points, _ = client.scroll(COLLECTION, limit=1, with_payload=False)
+    # Use Qdrant aggregation or just group client-side for small corpora
+    all_points, _ = client.scroll(COLLECTION, limit=10000, with_payload=True)
+    docs = {}
+    for p in all_points:
+        src = p.payload["source"]
+        docs[src] = docs.get(src, 0) + 1
+    return [{"source": k, "chunks": v} for k, v in docs.items()]
+
+
+@app.get("/docs/{source}/chunks")
+async def doc_chunks(source: str):
+    """Return all chunks for a source, in order."""
+    points, _ = client.scroll(
+        COLLECTION,
+        scroll_filter=Filter(
+            must=[FieldCondition(key="source", match=MatchValue(value=source))]
+        ),
+        limit=10000,
+        with_payload=True,
+    )
+    return sorted(points, key=lambda p: p.payload["chunk_index"])
+```
+
+---
+
+## "Did You Know" Facts (generated once at ingest)
+
+Add to `ingest.py` — run during ingestion, stored in payload:
+
+```python
+async def generate_fact(node_text: str) -> str:
+    """One-sentence surprising fact. Max 20 words. Run once per chunk."""
+    resp = await llm.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {"role": "system", "content": "Write one surprising fact from this text. Max 20 words."},
+            {"role": "user", "content": node_text},
+        ],
+    )
+    return resp.choices[0].message.content
+```
+
+In `ingest_file()`, after chunking:
+
+```python
+for i, node in enumerate(nodes):
+    vec = embed([node.text])[0]
+    fact = generate_fact(node.text)  # one LLM call per chunk, once only
+    points.append(PointStruct(
+        id=f"{pdf_path.stem}_{i}",
+        vector=vec,
+        payload={
+            "text": node.text,
+            "source": pdf_path.name,
+            "chunk_index": i,
+            "fact": fact,
+        },
+    ))
+```
+
+---
+
+## Frontend: Feed Screen
+
+```tsx
+// frontend/app/screens/Feed.tsx
+import { useEffect, useState } from "react";
+import { View, Text, FlatList, StyleSheet, Pressable } from "react-native";
+import { API_URL } from "../api";
+
+interface Passage {
+  text: string;
+  source: string;
+  chunk_index: number;
+  fact: string;
+}
+
+export default function Feed() {
+  const [passages, setPassages] = useState<Passage[]>([]);
+  const [expanded, setExpanded] = useState<number | null>(null);
+
+  useEffect(() => {
+    fetch(`${API_URL}/feed?limit=15`).then(r => r.json()).then(setPassages);
+  }, []);
+
+  return (
+    <FlatList
+      data={passages}
+      keyExtractor={(_, i) => String(i)}
+      renderItem={({ item, index }) => (
+        <Pressable
+          onPress={() => setExpanded(expanded === index ? null : index)}
+          style={styles.card}
+        >
+          {item.fact && (
+            <Text style={styles.fact}>{item.fact}</Text>
+          )}
+          <Text style={styles.source}>{item.source}</Text>
+          {(expanded === index || !item.fact) && (
+            <Text style={styles.text}>{item.text}</Text>
+          )}
+        </Pressable>
+      )}
+      contentContainerStyle={{ padding: 16 }}
+    />
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    marginBottom: 12,
+    padding: 14,
+    backgroundColor: "#f8f8f8",
+    borderRadius: 12,
+  },
+  fact: { fontSize: 15, fontWeight: "600", marginBottom: 8 },
+  source: { fontSize: 11, color: "#888", marginBottom: 4 },
+  text: { fontSize: 14, lineHeight: 21, color: "#333" },
+});
+```
+
+---
+
+## Cost of Passive Features
+
+| Feature | LLM calls | Runtime cost |
+|---------|-----------|--------------|
+| Feed (rotation) | 0 | $0 |
+| "Did you know" facts | 1 per chunk, **once** | ~$0.02 total for 15K chunks |
+| Doc browse | 0 | $0 |
+| Ask (existing) | 1 per question | ~$0.001 |
+
+All passive surfaces are **free at runtime** — LLM work happens once during
+ingestion.
+
+---
+
+## Updated `render.yaml` (unchanged, just confirming)
+
+```yaml
+services:
+  - type: web
+    name: rag-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        value: "https://rag-frontend.onrender.com"
+
+  - type: static
+    name: rag-frontend
+    rootDir: frontend
+    buildCommand: npx expo export --platform web
+    staticPublishDir: dist
+    envVars:
+      - key: EXPO_PUBLIC_API_URL
+        value: "https://rag-backend.onrender.com"
+```
+
+## Updated `.env` (backend/)
+
+```bash
+# --- OpenAI (embeddings + LLM) ---
+OPENAI_API_KEY=sk-xxxxx
+# Embedding model: text-embedding-3-small (1536-dim)
+# Chat model:      gpt-4o-mini
+
+# --- Qdrant Cloud ---
+QDRANT_URL=https://your-cluster.qdrant.io
+QDRANT_API_KEY=xxxxx
+
+# --- CORS ---
+CORS_ORIGINS=https://rag-frontend.onrender.com,http://localhost:8081
+```
+
+## Local Dev (no Docker)
+
+```bash
+# Terminal 1 — Backend
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+# .env: leave QDRANT_URL empty for embedded mode
+uvicorn main:app --   

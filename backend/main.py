@@ -16,9 +16,14 @@ from rag import COLLECTION, client, embed_query, generate_answer, search_qdrant
 from scraper import (
     DB_PATH,
     SCRAPE_INTERVAL_HOURS,
+    explain_item,
+    generate_weekly_digest,
     get_db,
+    get_weekly_digest,
     read_feed,
     run_scrape,
+    save_push_subscription,
+    store_weekly_digest,
 )
 
 ROOT = Path(__file__).parent.parent
@@ -43,11 +48,8 @@ def _scheduled_scrape():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Ensure the DB file exists before anything tries to read it
     db = get_db()
     db.close()
-
-    # Schedule periodic scrape
     _scheduler.add_job(
         _scheduled_scrape,
         "interval",
@@ -56,12 +58,8 @@ async def lifespan(app: FastAPI):
         replace_existing=True,
     )
     _scheduler.start()
-    logger.info(
-        "Scrape scheduler started — interval %d h", SCRAPE_INTERVAL_HOURS
-    )
-
-    yield  # app is running
-
+    logger.info("Scrape scheduler started — interval %d h", SCRAPE_INTERVAL_HOURS)
+    yield
     _scheduler.shutdown(wait=False)
 
 
@@ -69,7 +67,6 @@ async def lifespan(app: FastAPI):
 # App
 # ---------------------------------------------------------------------------
 
-# /docs is the documents API, so Swagger UI lives at /swagger.
 app = FastAPI(
     title="Kenya Public Documents RAG",
     docs_url="/swagger",
@@ -89,12 +86,28 @@ DOCS_DIR = ROOT / "docs"
 MAX_SCROLL = 10000
 
 
+# ---------------------------------------------------------------------------
+# Pydantic models
+# ---------------------------------------------------------------------------
+
 class Question(BaseModel):
     question: str
 
+class ExplainRequest(BaseModel):
+    text: str
+    fact: str
+
+class PushSubscription(BaseModel):
+    endpoint: str
+    keys: dict | None = None
+    expirationTime: int | None = None
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 def scroll_all(with_payload: bool = True, query_filter: Filter | None = None):
-    """Scroll the collection, tolerating a not-yet-created collection."""
     try:
         points, _ = client.scroll(
             COLLECTION,
@@ -108,7 +121,7 @@ def scroll_all(with_payload: bool = True, query_filter: Filter | None = None):
 
 
 # ---------------------------------------------------------------------------
-# Endpoints
+# Endpoints — Ask / RAG
 # ---------------------------------------------------------------------------
 
 @app.post("/ask")
@@ -128,27 +141,129 @@ async def ask(q: Question):
 
 @app.post("/ingest")
 def ingest(only: str | None = None):
-    """Ingest all docs, or only those whose filename contains `only`."""
     from ingest import ingest_all
-
     n = ingest_all(only=only)
     return {"chunks_ingested": n}
 
 
+# ---------------------------------------------------------------------------
+# Endpoints — Feed
+# ---------------------------------------------------------------------------
+
+@app.get("/feed")
+def feed(limit: int = 20, scraped_only: bool = False, topics: str = ""):
+    """
+    Merged feed. Optional ?topics=taxes,health filters scraped items by topic.
+    """
+    db = get_db()
+    scraped_raw = read_feed(db, limit=limit * 2)  # fetch extra for filtering
+    db.close()
+
+    # Topic filter
+    topic_filter = [t.strip() for t in topics.split(",") if t.strip()] if topics else []
+
+    scraped_rows = []
+    for item in scraped_raw:
+        item_topics = item.get("topics", [])
+        if topic_filter and not any(t in item_topics for t in topic_filter):
+            continue
+        scraped_rows.append({
+            "text":        item["text"],
+            "source":      item["source"],
+            "url":         item.get("url", ""),
+            "chunk_index": -1,
+            "fact":        item["fact"],
+            "topics":      item_topics,
+            "image_query": item.get("image_query", ""),
+            "is_scraped":  True,
+        })
+        if len(scraped_rows) >= limit:
+            break
+
+    if scraped_only:
+        return scraped_rows[:limit]
+
+    scraped_slots = min(len(scraped_rows), limit // 2)
+    qdrant_slots = limit - scraped_slots
+
+    qdrant_rows = []
+    if qdrant_slots > 0:
+        points = scroll_all()
+        if points:
+            seed = hashlib.md5(str(date.today()).encode()).hexdigest()
+            start = int(seed[:8], 16) % len(points)
+            ordered = points[start:] + points[:start]
+            qdrant_rows = [
+                {
+                    "text":        p.payload["text"],
+                    "source":      p.payload["source"],
+                    "url":         "",
+                    "chunk_index": p.payload["chunk_index"],
+                    "fact":        p.payload.get("fact", ""),
+                    "topics":      [],
+                    "image_query": "",
+                    "is_scraped":  False,
+                }
+                for p in ordered[:qdrant_slots]
+            ]
+
+    merged = []
+    si, qi = 0, 0
+    while len(merged) < limit and (si < len(scraped_rows) or qi < len(qdrant_rows)):
+        if si < scraped_slots and si < len(scraped_rows):
+            merged.append(scraped_rows[si])
+            si += 1
+        if len(merged) < limit and qi < len(qdrant_rows):
+            merged.append(qdrant_rows[qi])
+            qi += 1
+    return merged
+
+
+@app.post("/feed/explain")
+async def feed_explain(req: ExplainRequest):
+    """
+    Plain-English explanation of a feed item — what it means for a wananchi.
+    Runs the LLM synchronously (fast model, short response).
+    """
+    result = explain_item(req.text, req.fact)
+    return {"explanation": result}
+
+
+@app.get("/feed/weekly-digest")
+def feed_weekly_digest():
+    """Return the cached weekly digest, or generate one on demand."""
+    db = get_db()
+    cached = get_weekly_digest(db)
+    if cached:
+        db.close()
+        return cached
+
+    # Generate on demand from current feed items
+    items = read_feed(db, limit=60)
+    db.close()
+
+    if not items:
+        raise HTTPException(status_code=404, detail="No feed items to summarise yet.")
+
+    summary = generate_weekly_digest(items)
+    db = get_db()
+    store_weekly_digest(db, summary, len(items))
+    db.close()
+    return {"summary": summary, "item_count": len(items), "generated_at": int(__import__("time").time())}
+
+
+# ---------------------------------------------------------------------------
+# Endpoints — Scrape
+# ---------------------------------------------------------------------------
+
 @app.post("/scrape")
 async def scrape(background_tasks: BackgroundTasks):
-    """
-    Trigger a scrape run immediately.
-    Returns straight away; the scrape runs in the background.
-    Poll GET /scrape/status or just check the feed after ~30-60 s.
-    """
     background_tasks.add_task(_scheduled_scrape)
     return {"status": "scrape started"}
 
 
 @app.get("/scrape/status")
 def scrape_status():
-    """Return the count and age of scraped items currently in the DB."""
     db = get_db()
     row = db.execute(
         "SELECT COUNT(*), MAX(scraped_at), MIN(scraped_at) FROM scraped_feed"
@@ -163,77 +278,12 @@ def scrape_status():
     }
 
 
-@app.get("/feed")
-def feed(limit: int = 20, scraped_only: bool = False):
-    """
-    Merged feed:
-      - Up to half the limit from the live scraped DB (newest first)
-      - The rest from Qdrant corpus (rotating daily)
-
-    Pass ?scraped_only=true to see only the scraped items (useful for
-    debugging the scraper without needing Qdrant).
-    """
-    # --- Scraped items -------------------------------------------------------
-    db = get_db()
-    scraped = read_feed(db, limit=limit)
-    db.close()
-
-    scraped_rows = [
-        {
-            "text": item["text"],
-            "source": item["source"],
-            "url": item.get("url", ""),
-            "chunk_index": -1,  # scraped items have no chunk index
-            "fact": item["fact"],
-            "is_scraped": True,
-        }
-        for item in scraped
-    ]
-
-    if scraped_only:
-        return scraped_rows[:limit]
-
-    # --- Qdrant corpus items -------------------------------------------------
-    # Allocate half the slots to scraped content when it's available
-    scraped_slots = min(len(scraped_rows), limit // 2)
-    qdrant_slots = limit - scraped_slots
-
-    qdrant_rows = []
-    if qdrant_slots > 0:
-        points = scroll_all()
-        if points:
-            seed = hashlib.md5(str(date.today()).encode()).hexdigest()
-            start = int(seed[:8], 16) % len(points)
-            ordered = points[start:] + points[:start]
-            qdrant_rows = [
-                {
-                    "text": p.payload["text"],
-                    "source": p.payload["source"],
-                    "url": "",
-                    "chunk_index": p.payload["chunk_index"],
-                    "fact": p.payload.get("fact", ""),
-                    "is_scraped": False,
-                }
-                for p in ordered[:qdrant_slots]
-            ]
-
-    # Interleave: scraped item, qdrant item, scraped item, ...
-    merged = []
-    si, qi = 0, 0
-    while len(merged) < limit and (si < len(scraped_rows) or qi < len(qdrant_rows)):
-        if si < scraped_slots and si < len(scraped_rows):
-            merged.append(scraped_rows[si])
-            si += 1
-        if len(merged) < limit and qi < len(qdrant_rows):
-            merged.append(qdrant_rows[qi])
-            qi += 1
-
-    return merged
-
+# ---------------------------------------------------------------------------
+# Endpoints — Docs
+# ---------------------------------------------------------------------------
 
 @app.get("/docs")
 def list_docs():
-    """Distinct ingested sources with chunk counts."""
     counts: dict[str, int] = {}
     for p in scroll_all():
         source = p.payload["source"]
@@ -253,7 +303,6 @@ def list_docs():
 
 @app.get("/docs/{source}/chunks")
 def doc_chunks(source: str):
-    """All chunks of one source, in reading order."""
     points = scroll_all(
         query_filter=Filter(
             must=[FieldCondition(key="source", match=MatchValue(value=source))]
@@ -265,6 +314,26 @@ def doc_chunks(source: str):
         for p in ordered
     ]
 
+
+# ---------------------------------------------------------------------------
+# Endpoints — Push notifications
+# ---------------------------------------------------------------------------
+
+@app.post("/push/subscribe")
+def push_subscribe(sub: PushSubscription):
+    """Store a web push subscription endpoint."""
+    db = get_db()
+    payload = {"keys": sub.keys or {}}
+    if sub.expirationTime:
+        payload["expirationTime"] = sub.expirationTime
+    save_push_subscription(db, sub.endpoint, payload)
+    db.close()
+    return {"status": "subscribed"}
+
+
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
 
 @app.get("/healthz")
 async def health():

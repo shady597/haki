@@ -96,10 +96,7 @@ async function cacheFirstShell(request) {
   const cache = await caches.open(SHELL_CACHE);
   const cached = await cache.match(request);
   if (cached) {
-    // Revalidate in background
-    fetch(request)
-      .then((r) => { if (r.ok) cache.put(request, r); })
-      .catch(() => {});
+    fetch(request).then((r) => { if (r.ok) cache.put(request, r); }).catch(() => {});
     return cached;
   }
   try {
@@ -107,7 +104,6 @@ async function cacheFirstShell(request) {
     if (response.ok) cache.put(request, response.clone());
     return response;
   } catch {
-    // For navigation requests, return the cached shell
     if (request.mode === "navigate") {
       const shell = await cache.match("/");
       if (shell) return shell;
@@ -115,3 +111,33 @@ async function cacheFirstShell(request) {
     return new Response("Offline", { status: 503 });
   }
 }
+
+// ─── Push notifications ───────────────────────────────────────────────────────
+self.addEventListener("push", (event) => {
+  if (!event.data) return;
+  let data;
+  try { data = event.data.json(); } catch { data = { title: "Haki", body: event.data.text() }; }
+
+  event.waitUntil(
+    self.registration.showNotification(data.title ?? "Haki", {
+      body:  data.body  ?? "",
+      icon:  "/icons/icon-192.png",
+      badge: "/icons/icon-96.png",
+      data:  { url: data.url ?? "/" },
+      tag:   "haki-feed",
+      renotify: true,
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const url = event.notification.data?.url ?? "/";
+  event.waitUntil(
+    clients.matchAll({ type: "window", includeUncontrolled: true }).then((cs) => {
+      const existing = cs.find((c) => c.url === url && "focus" in c);
+      if (existing) return existing.focus();
+      return clients.openWindow(url);
+    })
+  );
+});

@@ -22,6 +22,21 @@ export function prettyName(source: string): string {
   );
 }
 
+/** Estimate reading time in minutes (avg 200 wpm). */
+export function readingTime(text: string): number {
+  return Math.max(1, Math.round(text.split(/\s+/).length / 200));
+}
+
+/** Deterministic item ID from source + text. */
+export function itemId(source: string, text: string): string {
+  let h = 0;
+  const s = source + text;
+  for (let i = 0; i < s.length; i++) {
+    h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h).toString(36);
+}
+
 export type AskResponse = {
   answer: string;
   sources: string[];
@@ -34,6 +49,8 @@ export type FeedItem = {
   chunk_index: number;
   fact: string;
   is_scraped?: boolean;
+  topics?: string[];       // assigned by backend
+  image_query?: string;    // search term for header image
 };
 
 export type DocInfo = {
@@ -46,6 +63,22 @@ export type Chunk = {
   text: string;
 };
 
+export type ExplainResponse = {
+  explanation: string;
+};
+
+export type WeeklyDigest = {
+  summary: string;
+  generated_at: number;
+  item_count: number;
+};
+
+export type PushSubscribeResponse = {
+  status: string;
+};
+
+// ── HTTP helpers ─────────────────────────────────────────────────────────────
+
 async function getJson<T>(path: string): Promise<T> {
   const res = await fetch(`${API_URL}${path}`);
   if (!res.ok) {
@@ -53,35 +86,45 @@ async function getJson<T>(path: string): Promise<T> {
     try {
       const body = await res.json();
       if (body?.detail) detail = String(body.detail);
-    } catch {
-      // non-JSON error body; keep the status message
-    }
+    } catch {}
     throw new Error(detail);
   }
   return res.json() as Promise<T>;
 }
 
-export async function askQuestion(question: string): Promise<AskResponse> {
-  const res = await fetch(`${API_URL}/ask`, {
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question }),
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     let detail = `API error: ${res.status}`;
     try {
-      const body = await res.json();
-      if (body?.detail) detail = String(body.detail);
-    } catch {
-      // non-JSON error body; keep the status message
-    }
+      const b = await res.json();
+      if (b?.detail) detail = String(b.detail);
+    } catch {}
     throw new Error(detail);
   }
-  return res.json() as Promise<AskResponse>;
+  return res.json() as Promise<T>;
 }
 
-export function fetchFeed(limit = 12): Promise<FeedItem[]> {
+// ── Endpoints ─────────────────────────────────────────────────────────────────
+
+export function fetchFeed(limit = 20): Promise<FeedItem[]> {
   return getJson<FeedItem[]>(`/feed?limit=${limit}`);
+}
+
+export function askQuestion(question: string): Promise<AskResponse> {
+  return postJson<AskResponse>("/ask", { question });
+}
+
+export function explainItem(text: string, fact: string): Promise<ExplainResponse> {
+  return postJson<ExplainResponse>("/feed/explain", { text, fact });
+}
+
+export function fetchWeeklyDigest(): Promise<WeeklyDigest> {
+  return getJson<WeeklyDigest>("/feed/weekly-digest");
 }
 
 export function listDocuments(): Promise<DocInfo[]> {
@@ -90,4 +133,17 @@ export function listDocuments(): Promise<DocInfo[]> {
 
 export function fetchDocChunks(source: string): Promise<Chunk[]> {
   return getJson<Chunk[]>(`/docs/${encodeURIComponent(source)}/chunks`);
+}
+
+export function subscribePush(subscription: PushSubscriptionJSON): Promise<PushSubscribeResponse> {
+  return postJson<PushSubscribeResponse>("/push/subscribe", subscription);
+}
+
+/**
+ * Returns an Unsplash Source URL for a topic image — no API key needed,
+ * works as an <Image> src directly. Falls back gracefully if the fetch fails.
+ */
+export function topicImageUrl(query: string): string {
+  const encoded = encodeURIComponent(query);
+  return `https://source.unsplash.com/800x400/?${encoded},kenya`;
 }

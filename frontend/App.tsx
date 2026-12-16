@@ -4,6 +4,8 @@ import { BlurView } from "expo-blur";
 import { ThemeProvider, useTheme } from "./app/ThemeContext";
 import { colors } from "./app/theme";
 import { PWAProvider } from "./app/PWAContext";
+import { TopicsProvider } from "./app/TopicsContext";
+import { PushProvider } from "./app/PushContext";
 import KenyaBackground from "./app/KenyaBackground";
 import GlassCard from "./app/GlassCard";
 import InstallBanner from "./app/InstallBanner";
@@ -13,17 +15,29 @@ import DocReader from "./app/screens/DocReader";
 import Docs from "./app/screens/Docs";
 import Feed from "./app/screens/Feed";
 import Home from "./app/screens/Home";
+import Saved from "./app/screens/Saved";
+import Topics from "./app/screens/Topics";
 import { registerServiceWorker } from "./app/registerSW";
 
-type Tab = "feed" | "ask" | "docs";
+type Tab = "feed" | "ask" | "docs" | "saved" | "topics";
 
 const TABS: { key: Tab; label: string; icon: string }[] = [
-  { key: "feed",  label: "Feed",      icon: "📡" },
-  { key: "ask",   label: "Ask",       icon: "💬" },
-  { key: "docs",  label: "Documents", icon: "📄" },
+  { key: "feed",   label: "Feed",     icon: "📡" },
+  { key: "ask",    label: "Ask",      icon: "💬" },
+  { key: "docs",   label: "Docs",     icon: "📄" },
+  { key: "saved",  label: "Saved",    icon: "🔖" },
+  { key: "topics", label: "Topics",   icon: "🏷️" },
 ];
 
-function TabBar({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
+function TabBar({
+  tab,
+  setTab,
+  unread,
+}: {
+  tab: Tab;
+  setTab: (t: Tab) => void;
+  unread: number;
+}) {
   const { theme, toggle } = useTheme();
   const c = colors(theme);
 
@@ -41,12 +55,19 @@ function TabBar({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
               pressed && { opacity: 0.75 },
             ]}
           >
-            <Text style={styles.tabIcon}>{t.icon}</Text>
+            <View style={styles.tabIconWrap}>
+              <Text style={styles.tabIcon}>{t.icon}</Text>
+              {t.key === "feed" && unread > 0 && (
+                <View style={[styles.badge, { backgroundColor: c.error }]}>
+                  <Text style={styles.badgeText}>{unread > 9 ? "9+" : unread}</Text>
+                </View>
+              )}
+            </View>
             <Text
               style={[
                 styles.tabLabel,
                 {
-                  color: active ? c.accent : c.textFaint,
+                  color:      active ? c.accent : c.textFaint,
                   fontWeight: active ? "700" : "400",
                 },
               ]}
@@ -85,9 +106,9 @@ function TabBar({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
         {
           borderTopColor: c.tabGlassBorder,
           backgroundColor: c.tabGlassBg,
-          // @ts-ignore web-only properties
+          // @ts-ignore web-only
           backdropFilter: "blur(24px) saturate(1.5)",
-          // @ts-ignore web-only properties
+          // @ts-ignore web-only
           WebkitBackdropFilter: "blur(24px) saturate(1.5)",
         },
       ]}
@@ -98,23 +119,26 @@ function TabBar({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
 }
 
 function AppShell() {
-  const [tab, setTab]               = useState<Tab>("feed");
+  const [tab,        setTab]        = useState<Tab>("feed");
   const [openSource, setOpenSource] = useState<string | null>(null);
   const [splashDone, setSplashDone] = useState(false);
+  const [askPrefill, setAskPrefill] = useState<string | undefined>(undefined);
+  const [unread,     setUnread]     = useState(0);
   const { theme } = useTheme();
   const c = colors(theme);
 
-  // Register service worker once on web
   useEffect(() => {
     if (Platform.OS === "web") registerServiceWorker();
   }, []);
 
+  const handleAskAbout = (question: string) => {
+    setAskPrefill(question);
+    setTab("ask");
+  };
+
   return (
     <KenyaBackground>
-      {/* Splash — renders on top until animation completes */}
       {!splashDone && <SplashScreen onDone={() => setSplashDone(true)} />}
-
-      {/* Install banner sits above everything, slides in from top */}
       <InstallBanner />
 
       <View style={[styles.shell, { paddingTop: 44 }]}>
@@ -122,7 +146,7 @@ function AppShell() {
           <DocReader source={openSource} onBack={() => setOpenSource(null)} />
         ) : (
           <>
-            {/* Page header */}
+            {/* Header */}
             <GlassCard style={styles.header}>
               <View style={styles.headerRow}>
                 <Image
@@ -137,17 +161,26 @@ function AppShell() {
                   </Text>
                 </View>
               </View>
-              {/* Install chip — only visible on web when prompt is available */}
               <InstallButton />
             </GlassCard>
 
+            {/* Screens */}
             <View style={styles.content}>
-              {tab === "feed" && <Feed />}
-              {tab === "ask" && <Home />}
-              {tab === "docs" && <Docs onOpen={setOpenSource} />}
+              {tab === "feed" && (
+                <Feed onAskAbout={handleAskAbout} />
+              )}
+              {tab === "ask" && (
+                <Home
+                  key={askPrefill}  // remount when prefill changes
+                  initialQuestion={askPrefill}
+                />
+              )}
+              {tab === "docs"   && <Docs onOpen={setOpenSource} />}
+              {tab === "saved"  && <Saved />}
+              {tab === "topics" && <Topics />}
             </View>
 
-            <TabBar tab={tab} setTab={setTab} />
+            <TabBar tab={tab} setTab={setTab} unread={unread} />
           </>
         )}
       </View>
@@ -158,9 +191,13 @@ function AppShell() {
 export default function App() {
   return (
     <ThemeProvider>
-      <PWAProvider>
-        <AppShell />
-      </PWAProvider>
+      <TopicsProvider>
+        <PushProvider>
+          <PWAProvider>
+            <AppShell />
+          </PWAProvider>
+        </PushProvider>
+      </TopicsProvider>
     </ThemeProvider>
   );
 }
@@ -173,51 +210,41 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingVertical: 14,
   },
-  headerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-  },
-  logoImg: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: "#1a1a1a",
-  },
-  headerText: {
-    flex: 1,
-  },
-  appTitle: {
-    fontSize: 26,
-    fontWeight: "800",
-    letterSpacing: -0.5,
-  },
-  appSub: {
-    fontSize: 12,
-    marginTop: 1,
-    letterSpacing: 0.2,
-  },
-  content:   { flex: 1 },
-  tabBar:    { borderTopWidth: StyleSheet.hairlineWidth },
+  headerRow:  { flexDirection: "row", alignItems: "center", gap: 12 },
+  logoImg:    { width: 44, height: 44, borderRadius: 22, backgroundColor: "#1a1a1a" },
+  headerText: { flex: 1 },
+  appTitle:   { fontSize: 26, fontWeight: "800", letterSpacing: -0.5 },
+  appSub:     { fontSize: 12, marginTop: 1, letterSpacing: 0.2 },
+  content:    { flex: 1 },
+  tabBar:     { borderTopWidth: StyleSheet.hairlineWidth },
   tabRow: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 8,
+    paddingHorizontal: 4,
     paddingVertical: 6,
     paddingBottom: 10,
   },
   tabItem: {
     flex: 1,
     alignItems: "center",
-    paddingVertical: 8,
-    paddingHorizontal: 4,
-    gap: 3,
+    paddingVertical: 6,
+    paddingHorizontal: 2,
+    gap: 2,
   },
-  tabIcon:  { fontSize: 20 },
-  tabLabel: { fontSize: 10, letterSpacing: 0.1 },
-  toggleBtn: {
-    paddingVertical: 8,
-    paddingHorizontal: 10,
+  tabIconWrap: { position: "relative" },
+  tabIcon:    { fontSize: 18 },
+  badge: {
+    position: "absolute",
+    top: -4,
+    right: -8,
+    borderRadius: 8,
+    minWidth: 16,
+    height: 16,
     alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 3,
   },
+  badgeText:  { color: "#fff", fontSize: 9, fontWeight: "700" },
+  tabLabel:   { fontSize: 9, letterSpacing: 0.1 },
+  toggleBtn:  { paddingVertical: 6, paddingHorizontal: 8, alignItems: "center" },
 });

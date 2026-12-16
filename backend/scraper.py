@@ -3,23 +3,23 @@ scraper.py — Kenya government website scraper for the live feed.
 
 Each run:
   1. Fetches target pages (HTML) from gov sites.
-  2. Extracts text passages worth reading (headings + paragraphs, press-release
-     style items, table rows with meaningful content).
-  3. Deduplicates against what was already stored (SHA-256 of the text).
-  4. Calls OpenRouter (google/gemini-flash-1.5) to produce a one-line "fact"
-     headline for each new passage.
-  5. Replaces the entire scraped_feed table — old entries are dropped, fresh
-     ones written.  The /feed endpoint merges this table with Qdrant results.
+  2. Extracts text passages worth reading.
+  3. Calls OpenRouter to produce a wananchi-focused headline (FACT_PROMPT),
+     assign topic tags (TOPICS_PROMPT), and generate an image search query
+     (IMAGE_PROMPT) — all in a single combined LLM call per passage.
+  4. Drops boilerplate passages (model returns SKIP).
+  5. Replaces the entire scraped_feed table — fresh each run.
 
-Run directly:  python scraper.py
-Run via API:   POST /scrape  (triggers asyncio.create_task internally)
-Scheduled:     APScheduler fires it every SCRAPE_INTERVAL_HOURS hours
-               (default 6, set via env var).
+Also exposes:
+  - explain_item(text, fact) → plain-English "what this means for you"
+  - generate_weekly_digest(items) → Monday summary card
+  - get_weekly_digest() / store_weekly_digest() — cached digest in DB
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -50,10 +50,7 @@ DB_PATH = Path(__file__).parent / "scraped_feed.db"
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
 SCRAPER_MODEL = os.getenv("SCRAPER_MODEL", "google/gemini-2.5-flash-lite")
 
-# Max passages kept in DB after one scrape run
 MAX_FEED_ITEMS = int(os.getenv("SCRAPE_MAX_ITEMS", "60"))
-
-# HTTP timeout per request (seconds)
 HTTP_TIMEOUT = 20
 
 HEADERS = {
@@ -63,32 +60,32 @@ HEADERS = {
     )
 }
 
+# All topic IDs — must match frontend storage.ts ALL_TOPICS
+TOPIC_IDS = [
+    "taxes", "cost", "politics", "health", "education",
+    "land", "jobs", "security", "environment", "elections",
+    "judiciary", "parliament",
+]
+
 # ---------------------------------------------------------------------------
 # Target sites
 # ---------------------------------------------------------------------------
 
 @dataclass
 class Target:
-    name: str          # human-readable label used as "source" in feed
-    url: str           # page to fetch
-    # CSS selectors to try in order; first that yields results wins
+    name: str
+    url: str
     selectors: list[str] = field(default_factory=list)
-    # Optionally follow links matching this pattern to sub-pages
     follow_pattern: str | None = None
-    # Maximum number of sub-pages to follow
     follow_limit: int = 3
 
 
 TARGETS: list[Target] = [
-    # --- National Treasury ---------------------------------------------------
-    # /press-releases/ returns a connection reset; /budget/ is stable
     Target(
         name="National Treasury",
         url="https://www.treasury.go.ke/budget/",
         selectors=["article", ".entry-content", ".post-content", "main p", "p"],
     ),
-    # --- Parliament ----------------------------------------------------------
-    # /the-national-assembly/whats-new 404s; home page has 1 real passage
     Target(
         name="Parliament of Kenya",
         url="https://www.parliament.go.ke/",
@@ -96,8 +93,6 @@ TARGETS: list[Target] = [
         follow_pattern=r"/parliament\.go\.ke/(news|press|media|updates|whats)",
         follow_limit=3,
     ),
-    # --- IEBC ----------------------------------------------------------------
-    # Confirmed 200 + 15 passages
     Target(
         name="IEBC",
         url="https://www.iebc.or.ke/news/",
@@ -105,8 +100,6 @@ TARGETS: list[Target] = [
         follow_pattern=r"/iebc\.or\.ke/news/\d{4}/",
         follow_limit=4,
     ),
-    # --- Judiciary -----------------------------------------------------------
-    # /news-and-updates/ confirmed 200 + 10 passages (redirected from other URLs)
     Target(
         name="Judiciary of Kenya",
         url="https://judiciary.go.ke/news-and-updates/",
@@ -114,8 +107,6 @@ TARGETS: list[Target] = [
         follow_pattern=r"/judiciary\.go\.ke/(news|press|updates)/",
         follow_limit=4,
     ),
-    # --- State House / Office of the President -------------------------------
-    # /news/ confirmed 200 + 15 passages; home also has 11
     Target(
         name="State House Kenya",
         url="https://www.president.go.ke/news/",
@@ -123,9 +114,6 @@ TARGETS: list[Target] = [
         follow_pattern=r"/president\.go\.ke/news/\d{4}/",
         follow_limit=4,
     ),
-    # --- NEMA ----------------------------------------------------------------
-    # Redirects to nema.go.ke/media-centre/press-releases/ — 200 + 1 passage
-    # (sparse but functional; keep as it fills out over time)
     Target(
         name="NEMA Kenya",
         url="https://nema.go.ke/media-centre/press-releases/",
@@ -133,10 +121,6 @@ TARGETS: list[Target] = [
         follow_pattern=r"/nema\.go\.ke/(news|press|media|releases)/",
         follow_limit=3,
     ),
-    # --- KRA -----------------------------------------------------------------
-    # Home returns 200 but 0 clean passages with generic selectors.
-    # Keep targeting it; real content likely behind JS or pagination.
-    # Using broad selectors as a best-effort.
     Target(
         name="Kenya Revenue Authority",
         url="https://www.kra.go.ke/",
@@ -144,8 +128,6 @@ TARGETS: list[Target] = [
         follow_pattern=r"/kra\.go\.ke/(news|media|press)/",
         follow_limit=3,
     ),
-    # --- Ministry of Health --------------------------------------------------
-    # /news/ and /press-releases/ both hard-reset; home returns 1 passage.
     Target(
         name="Ministry of Health",
         url="https://www.health.go.ke/",
@@ -153,9 +135,6 @@ TARGETS: list[Target] = [
         follow_pattern=r"/health\.go\.ke/(news|press|releases)/",
         follow_limit=2,
     ),
-    # --- Central Bank of Kenya -----------------------------------------------
-    # Persistent 307 redirect loop on all tried URLs; include home as fallback.
-    # TODO: CBK may require session cookies or JS; monitor and update URL.
     Target(
         name="Central Bank of Kenya",
         url="https://www.centralbank.go.ke/",
@@ -169,7 +148,7 @@ TARGETS: list[Target] = [
 
 def get_db() -> sqlite3.Connection:
     db = sqlite3.connect(DB_PATH)
-    db.execute(
+    db.executescript(
         """
         CREATE TABLE IF NOT EXISTS scraped_feed (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -177,11 +156,36 @@ def get_db() -> sqlite3.Connection:
             url         TEXT NOT NULL,
             text        TEXT NOT NULL,
             fact        TEXT NOT NULL DEFAULT '',
+            topics      TEXT NOT NULL DEFAULT '[]',
+            image_query TEXT NOT NULL DEFAULT '',
             hash        TEXT NOT NULL UNIQUE,
             scraped_at  INTEGER NOT NULL
-        )
+        );
+
+        CREATE TABLE IF NOT EXISTS weekly_digest (
+            id           INTEGER PRIMARY KEY CHECK (id = 1),
+            summary      TEXT NOT NULL,
+            item_count   INTEGER NOT NULL DEFAULT 0,
+            generated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            endpoint     TEXT NOT NULL UNIQUE,
+            payload      TEXT NOT NULL,
+            created_at   INTEGER NOT NULL
+        );
         """
     )
+    # Add new columns to existing DBs that predate this schema
+    for col, dflt in [
+        ("topics",      "'[]'"),
+        ("image_query", "''"),
+    ]:
+        try:
+            db.execute(f"ALTER TABLE scraped_feed ADD COLUMN {col} TEXT NOT NULL DEFAULT {dflt}")
+        except sqlite3.OperationalError:
+            pass  # column already exists
     db.commit()
     return db
 
@@ -192,20 +196,21 @@ def clear_feed(db: sqlite3.Connection) -> None:
 
 
 def insert_items(db: sqlite3.Connection, items: list[dict]) -> int:
-    """Insert items; silently skip hash collisions. Returns inserted count."""
     inserted = 0
     for item in items:
         try:
             db.execute(
                 """
-                INSERT INTO scraped_feed (source, url, text, fact, hash, scraped_at)
-                VALUES (:source, :url, :text, :fact, :hash, :scraped_at)
+                INSERT INTO scraped_feed
+                    (source, url, text, fact, topics, image_query, hash, scraped_at)
+                VALUES
+                    (:source, :url, :text, :fact, :topics, :image_query, :hash, :scraped_at)
                 """,
                 item,
             )
             inserted += 1
         except sqlite3.IntegrityError:
-            pass  # duplicate hash
+            pass
     db.commit()
     return inserted
 
@@ -213,7 +218,7 @@ def insert_items(db: sqlite3.Connection, items: list[dict]) -> int:
 def read_feed(db: sqlite3.Connection, limit: int = 20) -> list[dict]:
     rows = db.execute(
         """
-        SELECT source, url, text, fact
+        SELECT source, url, text, fact, topics, image_query
         FROM scraped_feed
         ORDER BY scraped_at DESC, id DESC
         LIMIT ?
@@ -221,8 +226,57 @@ def read_feed(db: sqlite3.Connection, limit: int = 20) -> list[dict]:
         (limit,),
     ).fetchall()
     return [
-        {"source": r[0], "url": r[1], "text": r[2], "fact": r[3]} for r in rows
+        {
+            "source":      r[0],
+            "url":         r[1],
+            "text":        r[2],
+            "fact":        r[3],
+            "topics":      json.loads(r[4] or "[]"),
+            "image_query": r[5] or "",
+        }
+        for r in rows
     ]
+
+
+def store_weekly_digest(db: sqlite3.Connection, summary: str, item_count: int) -> None:
+    db.execute(
+        """
+        INSERT INTO weekly_digest (id, summary, item_count, generated_at)
+        VALUES (1, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            summary=excluded.summary,
+            item_count=excluded.item_count,
+            generated_at=excluded.generated_at
+        """,
+        (summary, item_count, int(time.time())),
+    )
+    db.commit()
+
+
+def get_weekly_digest(db: sqlite3.Connection) -> dict | None:
+    row = db.execute(
+        "SELECT summary, item_count, generated_at FROM weekly_digest WHERE id=1"
+    ).fetchone()
+    if not row:
+        return None
+    return {"summary": row[0], "item_count": row[1], "generated_at": row[2]}
+
+
+def get_push_subscriptions(db: sqlite3.Connection) -> list[dict]:
+    rows = db.execute("SELECT endpoint, payload FROM push_subscriptions").fetchall()
+    return [{"endpoint": r[0], **json.loads(r[1])} for r in rows]
+
+
+def save_push_subscription(db: sqlite3.Connection, endpoint: str, payload: dict) -> None:
+    db.execute(
+        """
+        INSERT INTO push_subscriptions (endpoint, payload, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(endpoint) DO UPDATE SET payload=excluded.payload
+        """,
+        (endpoint, json.dumps(payload), int(time.time())),
+    )
+    db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -232,9 +286,7 @@ def read_feed(db: sqlite3.Connection, limit: int = 20) -> list[dict]:
 def fetch_html(url: str, client: httpx.Client) -> str | None:
     try:
         resp = client.get(url, timeout=HTTP_TIMEOUT, follow_redirects=True)
-        if resp.status_code == 200 and "text/html" in resp.headers.get(
-            "content-type", ""
-        ):
+        if resp.status_code == 200 and "text/html" in resp.headers.get("content-type", ""):
             return resp.text
         logger.debug("Skipping %s — status %d", url, resp.status_code)
     except Exception as exc:
@@ -246,14 +298,12 @@ def fetch_html(url: str, client: httpx.Client) -> str | None:
 # Text extraction
 # ---------------------------------------------------------------------------
 
-MIN_PASSAGE_LEN = 80   # characters; shorter snippets are noise
-MAX_PASSAGE_LEN = 800  # truncate long passages fed to the LLM
+MIN_PASSAGE_LEN = 80
+MAX_PASSAGE_LEN = 800
 
 
 def _clean(text: str) -> str:
-    """Collapse whitespace and strip boilerplate fragments."""
     text = re.sub(r"\s+", " ", text).strip()
-    # Drop fragments that are just nav labels or social media noise
     skip_phrases = [
         "home", "skip to", "javascript", "cookie", "privacy policy",
         "terms of use", "site map", "read more", "click here",
@@ -266,15 +316,11 @@ def _clean(text: str) -> str:
 
 
 def extract_passages(html: str, target: Target, page_url: str) -> list[str]:
-    """Try each selector in order; return the first non-empty result set."""
     soup = BeautifulSoup(html, "html.parser")
-
-    # Remove nav, footer, aside, scripts, styles
     for tag in soup(["nav", "footer", "aside", "script", "style", "header"]):
         tag.decompose()
 
     passages: list[str] = []
-
     for selector in target.selectors:
         elements = soup.select(selector)
         if not elements:
@@ -285,35 +331,30 @@ def extract_passages(html: str, target: Target, page_url: str) -> list[str]:
             if len(cleaned) >= MIN_PASSAGE_LEN:
                 passages.append(cleaned[:MAX_PASSAGE_LEN])
         if passages:
-            break  # found something with this selector; stop
+            break
 
-    # Fallback: grab all <p> tags
     if not passages:
         for p in soup.find_all("p"):
             cleaned = _clean(p.get_text(separator=" ", strip=True))
             if len(cleaned) >= MIN_PASSAGE_LEN:
                 passages.append(cleaned[:MAX_PASSAGE_LEN])
 
-    # Deduplicate while preserving order
     seen: set[str] = set()
     unique: list[str] = []
     for p in passages:
         if p not in seen:
             seen.add(p)
             unique.append(p)
-
-    return unique[:20]  # cap per page
+    return unique[:20]
 
 
 def collect_links(html: str, base_url: str, pattern: str) -> list[str]:
-    """Find links on a page that match the given regex pattern."""
     soup = BeautifulSoup(html, "html.parser")
     rx = re.compile(pattern)
     found: list[str] = []
     seen: set[str] = set()
     for a in soup.find_all("a", href=True):
         href = urljoin(base_url, a["href"])
-        # Only same-host links
         if urlparse(href).netloc != urlparse(base_url).netloc:
             continue
         if rx.search(href) and href not in seen:
@@ -323,7 +364,7 @@ def collect_links(html: str, base_url: str, pattern: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# LLM fact generation
+# LLM helpers
 # ---------------------------------------------------------------------------
 
 def _llm_client() -> OpenAI:
@@ -332,67 +373,171 @@ def _llm_client() -> OpenAI:
     kwargs: dict = {"api_key": api_key}
     if base_url:
         kwargs["base_url"] = base_url
-        kwargs["default_headers"] = {"X-Title": "Haki Scraper"}
+        kwargs["default_headers"] = {"X-Title": "Haki"}
     return OpenAI(**kwargs)
 
 
-FACT_PROMPT = """\
-You write for ordinary Kenyans — wananchi who care about the cost of unga, \
-their tax burden, whether politicians are delivering, job prospects, land rights, \
-healthcare access, school fees, water supply, and government accountability.
+# Combined prompt: headline + topics + image query in one call
+COMBINED_PROMPT = """\
+You write for ordinary Kenyans — wananchi who care about taxes, cost of unga, \
+politicians delivering, jobs, land, healthcare, school fees, water, and accountability.
 
-Given the passage below from a Kenyan government source, do ONE of two things:
+Given the passage below from a Kenyan government source, respond with ONLY a \
+JSON object (no markdown, no code fences) with these exact keys:
 
-1. If the passage contains something that DIRECTLY affects everyday Kenyans \
-(policy change, tax, levy, fine, budget allocation, service cut or improvement, \
-political action or inaction, corruption finding, election matter, cost-of-living \
-impact, public health directive, land ruling, employment figure) — write a single \
-plain-English headline of MAX 20 WORDS that names the specific impact on ordinary \
-people. Be direct and concrete. Use active voice. No jargon.
+  "fact"        — A single plain-English headline MAX 20 WORDS directly naming \
+the impact on ordinary Kenyans. Active voice, specific numbers/names where present. \
+OR the string "SKIP" if the passage is pure institutional boilerplate (meeting \
+notice, ceremonial appointment, website disclaimer) with zero public impact.
 
-   Good examples:
-   - "KRA raises fuel levy by Ksh 5 per litre starting January"
-   - "Ruto signs bill cutting NHIF contributions for low-income workers"
-   - "Parliament approves Ksh 2.1B for free primary school meals"
-   - "High Court blocks eviction of 4,000 families in Mukuru"
+  "topics"      — A JSON array of 1-3 topic IDs from this list that best match \
+the passage (use [] if SKIP):
+{topic_list}
 
-2. If the passage is pure institutional boilerplate — a committee meeting notice, \
-an administrative appointment with no public impact, a ceremonial event, a website \
-disclaimer — respond with exactly the word: SKIP
+  "image_query" — A short 2-5 word image search phrase that would surface a \
+relevant photo (e.g. "Kenya parliament building", "William Ruto summit", \
+"Nairobi market cost of living", "KRA tax office Kenya"). \
+Match the most visually specific entity in the passage. Empty string if SKIP.
 
-No quotes, no preamble, no explanation. Just the headline or SKIP.
+Examples of good responses:
+{{"fact":"KRA raises fuel levy Ksh 5 per litre from January","topics":["taxes","cost"],"image_query":"KRA Kenya tax office"}}
+{{"fact":"Parliament approves Ksh 2.1B for free school meals","topics":["education","parliament"],"image_query":"Kenya parliament building Nairobi"}}
+{{"fact":"SKIP","topics":[],"image_query":""}}
 
 Passage:
 {text}"""
 
 
-def generate_facts_batch(passages: list[str], model: str) -> list[str]:
+def _parse_combined(raw: str) -> dict:
+    """Parse the JSON response from COMBINED_PROMPT. Returns defaults on failure."""
+    raw = raw.strip()
+    # Strip markdown code fences if the model adds them
+    raw = re.sub(r"^```[a-z]*\n?", "", raw)
+    raw = re.sub(r"\n?```$", "", raw)
+    try:
+        data = json.loads(raw)
+        fact = str(data.get("fact", "")).strip().strip('"\'')
+        topics = [t for t in data.get("topics", []) if t in TOPIC_IDS]
+        image_query = str(data.get("image_query", "")).strip()
+        return {"fact": fact, "topics": topics, "image_query": image_query}
+    except Exception:
+        logger.debug("Could not parse combined response: %r", raw)
+        return {"fact": "", "topics": [], "image_query": ""}
+
+
+def generate_enrichments_batch(passages: list[str], model: str) -> list[dict]:
     """
-    Generate a wananchi-focused headline for each passage.
-    Returns a parallel list of strings; entries that the model marks as
-    institutional boilerplate are returned as the sentinel "SKIP" so the
-    caller can filter them out.
-    Falls back to empty string on API error.
+    For each passage, return {"fact", "topics", "image_query"}.
+    Passages where fact=="SKIP" or fact=="" are marked for removal.
     """
     client = _llm_client()
-    facts: list[str] = []
+    topic_list = "\n".join(f'  "{t}"' for t in TOPIC_IDS)
+    prompt_template = COMBINED_PROMPT.replace("{topic_list}", topic_list)
+
+    results: list[dict] = []
     for text in passages:
         try:
             resp = client.chat.completions.create(
                 model=model,
                 messages=[
-                    {"role": "user", "content": FACT_PROMPT.format(text=text)}
+                    {"role": "user", "content": prompt_template.replace("{text}", text)}
                 ],
-                max_tokens=80,
-                temperature=0.4,
+                max_tokens=120,
+                temperature=0.3,
             )
-            fact = resp.choices[0].message.content.strip().strip('"\'')
+            parsed = _parse_combined(resp.choices[0].message.content)
         except Exception as exc:
-            logger.warning("Fact generation failed: %s", exc)
-            fact = ""
-        facts.append(fact)
-        time.sleep(0.15)  # gentle rate-limit
-    return facts
+            logger.warning("Enrichment failed: %s", exc)
+            parsed = {"fact": "", "topics": [], "image_query": ""}
+        results.append(parsed)
+        time.sleep(0.15)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Plain-English explanation (used by /feed/explain endpoint)
+# ---------------------------------------------------------------------------
+
+EXPLAIN_PROMPT = """\
+You are a trusted community educator in Kenya. A wananchi has read the following \
+government news item and wants to know what it means for their daily life.
+
+Headline: {fact}
+Full passage: {text}
+
+Write 2-4 short paragraphs in plain English (no jargon) explaining:
+1. What is actually happening or being decided.
+2. How it directly affects ordinary Kenyans — give concrete examples \
+   (cost at the pump, school fees, clinic visit, job market, etc.).
+3. What a Kenyan can do about it or look out for.
+
+Be honest. If the impact is uncertain or small, say so. Do not inflate or minimise."""
+
+
+def explain_item(text: str, fact: str, model: str | None = None) -> str:
+    """Generate a plain-English explanation of a feed item."""
+    m = model or SCRAPER_MODEL
+    client = _llm_client()
+    try:
+        resp = client.chat.completions.create(
+            model=m,
+            messages=[
+                {
+                    "role": "user",
+                    "content": EXPLAIN_PROMPT.format(fact=fact, text=text),
+                }
+            ],
+            max_tokens=400,
+            temperature=0.5,
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as exc:
+        logger.error("explain_item failed: %s", exc)
+        return "Could not generate explanation. Please try again."
+
+
+# ---------------------------------------------------------------------------
+# Weekly digest
+# ---------------------------------------------------------------------------
+
+DIGEST_PROMPT = """\
+You are a Kenyan civic journalist writing a weekly summary for ordinary wananchi.
+
+Here are the top government news headlines from the past week:
+
+{headlines}
+
+Write a "What happened this week in Kenya" digest of 3-5 short paragraphs. \
+Group related items. Lead with what most affects ordinary Kenyans — cost of living, \
+taxes, services, political accountability. Be direct, specific, and plain. \
+No jargon. End with one sentence about what to watch next week."""
+
+
+def generate_weekly_digest(items: list[dict], model: str | None = None) -> str:
+    """Generate a weekly digest from a list of feed items (each has 'fact')."""
+    m = model or SCRAPER_MODEL
+    client = _llm_client()
+    headlines = "\n".join(
+        f"- {item['fact']}" for item in items if item.get("fact")
+    )
+    if not headlines:
+        return "No significant updates this week."
+    try:
+        resp = client.chat.completions.create(
+            model=m,
+            messages=[
+                {
+                    "role": "user",
+                    "content": DIGEST_PROMPT.format(headlines=headlines),
+                }
+            ],
+            max_tokens=600,
+            temperature=0.5,
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as exc:
+        logger.error("generate_weekly_digest failed: %s", exc)
+        return "Could not generate digest."
 
 
 # ---------------------------------------------------------------------------
@@ -404,10 +549,7 @@ def _hash(text: str) -> str:
 
 
 def scrape_target(target: Target, http: httpx.Client) -> Generator[dict, None, None]:
-    """Yield raw passage dicts (without facts) for a single target."""
     urls_to_fetch = [target.url]
-
-    # Optionally follow sub-page links from the index page
     if target.follow_pattern:
         index_html = fetch_html(target.url, http)
         if index_html:
@@ -421,20 +563,18 @@ def scrape_target(target: Target, http: httpx.Client) -> Generator[dict, None, N
         passages = extract_passages(html, target, url)
         for text in passages:
             yield {
-                "source": target.name,
-                "url": url,
-                "text": text,
-                "fact": "",
-                "hash": _hash(f"{target.name}:{text}"),
-                "scraped_at": int(time.time()),
+                "source":      target.name,
+                "url":         url,
+                "text":        text,
+                "fact":        "",
+                "topics":      "[]",
+                "image_query": "",
+                "hash":        _hash(f"{target.name}:{text}"),
+                "scraped_at":  int(time.time()),
             }
 
 
 def run_scrape() -> dict:
-    """
-    Full scrape run: fetch → extract → generate facts → overwrite DB.
-    Returns a summary dict.
-    """
     logger.info("Scrape run started")
     t0 = time.time()
 
@@ -449,30 +589,40 @@ def run_scrape() -> dict:
             except Exception as exc:
                 logger.error("Target %s failed: %s", target.name, exc)
 
-    # Trim to global limit before hitting the LLM
     all_items = all_items[:MAX_FEED_ITEMS]
 
-    # Generate facts and filter out boilerplate passages
-    passages = [item["text"] for item in all_items]
-    if passages and (os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")):
-        logger.info("Generating %d facts via %s …", len(passages), SCRAPER_MODEL)
-        facts = generate_facts_batch(passages, SCRAPER_MODEL)
+    if all_items and (os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")):
+        passages = [item["text"] for item in all_items]
+        logger.info("Enriching %d passages via %s …", len(passages), SCRAPER_MODEL)
+        enrichments = generate_enrichments_batch(passages, SCRAPER_MODEL)
+
         kept: list[dict] = []
         skipped = 0
-        for item, fact in zip(all_items, facts):
-            if fact.upper() == "SKIP" or not fact:
+        for item, enrich in zip(all_items, enrichments):
+            fact = enrich.get("fact", "")
+            if not fact or fact.upper() == "SKIP":
                 skipped += 1
                 continue
-            item["fact"] = fact
+            item["fact"]        = fact
+            item["topics"]      = json.dumps(enrich.get("topics", []))
+            item["image_query"] = enrich.get("image_query", "")
             kept.append(item)
-        logger.info(
-            "  → kept %d items, skipped %d as boilerplate", len(kept), skipped
-        )
-        all_items = kept
-    else:
-        logger.warning("No LLM key found — facts will be empty.")
 
-    # Overwrite DB
+        logger.info("  → kept %d, skipped %d as boilerplate", len(kept), skipped)
+        all_items = kept
+
+        # Regenerate weekly digest on each scrape
+        try:
+            digest_text = generate_weekly_digest(all_items)
+            db = get_db()
+            store_weekly_digest(db, digest_text, len(all_items))
+            db.close()
+            logger.info("Weekly digest updated.")
+        except Exception as exc:
+            logger.error("Weekly digest generation failed: %s", exc)
+    else:
+        logger.warning("No LLM key — skipping enrichment.")
+
     db = get_db()
     clear_feed(db)
     inserted = insert_items(db, all_items)
@@ -480,7 +630,7 @@ def run_scrape() -> dict:
 
     elapsed = round(time.time() - t0, 1)
     summary = {
-        "items_scraped": len(all_items),
+        "items_scraped":  len(all_items),
         "items_inserted": inserted,
         "elapsed_seconds": elapsed,
     }

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
@@ -21,8 +21,10 @@ const EXAMPLES = [
   "What are the pillars of Kenya Vision 2030?",
 ];
 
-export default function Home() {
-  const [question, setQuestion] = useState("");
+type Props = { initialQuestion?: string };
+
+export default function Home({ initialQuestion }: Props) {
+  const [question, setQuestion] = useState(initialQuestion ?? "");
   const [answer, setAnswer]     = useState<string | null>(null);
   const [sources, setSources]   = useState<string[]>([]);
   const [loading, setLoading]   = useState(false);
@@ -32,14 +34,26 @@ export default function Home() {
   // Answer card fade-in
   const answerAnim = useRef(new Animated.Value(0)).current;
 
-  const handleAsk = async () => {
-    if (!question.trim() || loading) return;
+  // Auto-submit when pre-filled from Feed
+  useEffect(() => {
+    if (initialQuestion?.trim()) {
+      setTimeout(() => handleAskRef.current(initialQuestion.trim()), 100);
+    }
+  }, []);
+
+  const handleAskRef = useRef<(q: string) => void>(() => {});
+
+  const handleAsk = async (q?: string) => {
+    const qText = (q ?? question).trim();
+    if (!qText || loading) return;
+    if (q) setQuestion(q);
+    handleAskRef.current = handleAsk;
     setLoading(true);
     setAnswer(null);
     setSources([]);
     answerAnim.setValue(0);
     try {
-      const result = await askQuestion(question.trim());
+      const result = await askQuestion(qText);
       setAnswer(result.answer);
       setSources(result.sources);
       Animated.timing(answerAnim, {
@@ -82,7 +96,7 @@ export default function Home() {
           value={question}
           onChangeText={setQuestion}
           multiline
-          onSubmitEditing={handleAsk}
+          onSubmitEditing={() => handleAsk()}
         />
 
         {/* Example chips */}
@@ -107,7 +121,7 @@ export default function Home() {
 
         {/* Ask button */}
         <Pressable
-          onPress={handleAsk}
+          onPress={() => handleAsk()}
           disabled={loading || !question.trim()}
           style={({ pressed }) => [
             styles.askBtn,

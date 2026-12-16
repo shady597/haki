@@ -336,16 +336,44 @@ def _llm_client() -> OpenAI:
     return OpenAI(**kwargs)
 
 
-FACT_PROMPT = (
-    "You are a news editor. Given the passage below from a Kenyan government "
-    "website, write a single plain-English headline sentence (max 20 words) "
-    "that captures the most important fact or action described. "
-    "No quotes, no preamble, just the headline.\n\nPassage:\n{text}"
-)
+FACT_PROMPT = """\
+You write for ordinary Kenyans — wananchi who care about the cost of unga, \
+their tax burden, whether politicians are delivering, job prospects, land rights, \
+healthcare access, school fees, water supply, and government accountability.
+
+Given the passage below from a Kenyan government source, do ONE of two things:
+
+1. If the passage contains something that DIRECTLY affects everyday Kenyans \
+(policy change, tax, levy, fine, budget allocation, service cut or improvement, \
+political action or inaction, corruption finding, election matter, cost-of-living \
+impact, public health directive, land ruling, employment figure) — write a single \
+plain-English headline of MAX 20 WORDS that names the specific impact on ordinary \
+people. Be direct and concrete. Use active voice. No jargon.
+
+   Good examples:
+   - "KRA raises fuel levy by Ksh 5 per litre starting January"
+   - "Ruto signs bill cutting NHIF contributions for low-income workers"
+   - "Parliament approves Ksh 2.1B for free primary school meals"
+   - "High Court blocks eviction of 4,000 families in Mukuru"
+
+2. If the passage is pure institutional boilerplate — a committee meeting notice, \
+an administrative appointment with no public impact, a ceremonial event, a website \
+disclaimer — respond with exactly the word: SKIP
+
+No quotes, no preamble, no explanation. Just the headline or SKIP.
+
+Passage:
+{text}"""
 
 
 def generate_facts_batch(passages: list[str], model: str) -> list[str]:
-    """Generate a headline for each passage. Falls back to empty string on error."""
+    """
+    Generate a wananchi-focused headline for each passage.
+    Returns a parallel list of strings; entries that the model marks as
+    institutional boilerplate are returned as the sentinel "SKIP" so the
+    caller can filter them out.
+    Falls back to empty string on API error.
+    """
     client = _llm_client()
     facts: list[str] = []
     for text in passages:
@@ -355,12 +383,10 @@ def generate_facts_batch(passages: list[str], model: str) -> list[str]:
                 messages=[
                     {"role": "user", "content": FACT_PROMPT.format(text=text)}
                 ],
-                max_tokens=60,
-                temperature=0.3,
+                max_tokens=80,
+                temperature=0.4,
             )
-            fact = resp.choices[0].message.content.strip()
-            # Strip surrounding quotes some models add
-            fact = fact.strip('"\'')
+            fact = resp.choices[0].message.content.strip().strip('"\'')
         except Exception as exc:
             logger.warning("Fact generation failed: %s", exc)
             fact = ""
@@ -426,13 +452,23 @@ def run_scrape() -> dict:
     # Trim to global limit before hitting the LLM
     all_items = all_items[:MAX_FEED_ITEMS]
 
-    # Generate facts
+    # Generate facts and filter out boilerplate passages
     passages = [item["text"] for item in all_items]
     if passages and (os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")):
         logger.info("Generating %d facts via %s …", len(passages), SCRAPER_MODEL)
         facts = generate_facts_batch(passages, SCRAPER_MODEL)
+        kept: list[dict] = []
+        skipped = 0
         for item, fact in zip(all_items, facts):
+            if fact.upper() == "SKIP" or not fact:
+                skipped += 1
+                continue
             item["fact"] = fact
+            kept.append(item)
+        logger.info(
+            "  → kept %d items, skipped %d as boilerplate", len(kept), skipped
+        )
+        all_items = kept
     else:
         logger.warning("No LLM key found — facts will be empty.")
 

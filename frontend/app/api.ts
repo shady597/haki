@@ -30,8 +30,10 @@ export type AskResponse = {
 export type FeedItem = {
   text: string;
   source: string;
+  url?: string;
   chunk_index: number;
   fact: string;
+  is_scraped?: boolean;
 };
 
 export type DocInfo = {

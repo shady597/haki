@@ -6,3 +6,7 @@ openai
 llama-index-core
 pypdf
 python-dotenv
+# Scraper dependencies
+httpx
+beautifulsoup4
+apscheduler

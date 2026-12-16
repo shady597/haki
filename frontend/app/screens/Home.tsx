@@ -1,13 +1,19 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Button,
+  Animated,
+  Easing,
+  Pressable,
   ScrollView,
+  StyleSheet,
   Text,
   TextInput,
   View,
 } from "react-native";
 import { askQuestion } from "../api";
+import { useTheme } from "../ThemeContext";
+import { colors } from "../theme";
+import GlassCard from "../GlassCard";
 
 const EXAMPLES = [
   "What does Article 43 say about economic and social rights?",
@@ -17,71 +23,168 @@ const EXAMPLES = [
 
 export default function Home() {
   const [question, setQuestion] = useState("");
-  const [answer, setAnswer] = useState<string | null>(null);
-  const [sources, setSources] = useState<string[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [answer, setAnswer]     = useState<string | null>(null);
+  const [sources, setSources]   = useState<string[]>([]);
+  const [loading, setLoading]   = useState(false);
+  const { theme } = useTheme();
+  const c = colors(theme);
+
+  // Answer card fade-in
+  const answerAnim = useRef(new Animated.Value(0)).current;
 
   const handleAsk = async () => {
     if (!question.trim() || loading) return;
     setLoading(true);
     setAnswer(null);
     setSources([]);
+    answerAnim.setValue(0);
     try {
       const result = await askQuestion(question.trim());
       setAnswer(result.answer);
       setSources(result.sources);
+      Animated.timing(answerAnim, {
+        toValue: 1,
+        duration: 500,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
     } catch (e: any) {
       setAnswer(`Error: ${e.message}`);
+      answerAnim.setValue(1);
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <ScrollView contentContainerStyle={{ padding: 16 }}>
-      <Text style={{ fontSize: 22, fontWeight: "bold", marginBottom: 4 }}>
-        Ask Kenya's Public Documents
+    <ScrollView
+      style={styles.scroll}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+    >
+      <Text style={[styles.title, { color: c.text }]}>Ask Kenya's Documents</Text>
+      <Text style={[styles.subtitle, { color: c.textMuted }]}>
+        Constitution 2010 · Vision 2030 · Health Policy · NDC & more
       </Text>
-      <Text style={{ color: "#666", marginBottom: 12 }}>
-        Constitution of Kenya 2010 · Kenya Vision 2030
-      </Text>
-      <TextInput
-        style={{
-          borderWidth: 1,
-          borderColor: "#ccc",
-          padding: 10,
-          marginBottom: 8,
-          borderRadius: 8,
-          minHeight: 72,
-        }}
-        placeholder="Type a question…"
-        value={question}
-        onChangeText={setQuestion}
-        multiline
-      />
-      <Button title="Ask" onPress={handleAsk} disabled={loading} />
-      <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 8 }}>
-        {EXAMPLES.map((ex) => (
-          <Text
-            key={ex}
-            onPress={() => setQuestion(ex)}
-            style={{ fontSize: 12, color: "#1a5fb4", marginRight: 12, marginTop: 6 }}
-          >
-            {ex}
-          </Text>
-        ))}
-      </View>
-      {loading && <ActivityIndicator style={{ marginTop: 16 }} />}
-      {answer && (
-        <View style={{ marginTop: 16 }}>
-          <Text style={{ fontSize: 15, lineHeight: 22 }}>{answer}</Text>
-          {sources.length > 0 && (
-            <Text style={{ marginTop: 8, fontSize: 12, color: "#666" }}>
-              Sources: {sources.join(", ")}
-            </Text>
-          )}
+
+      {/* Input card */}
+      <GlassCard style={styles.inputCard}>
+        <TextInput
+          style={[
+            styles.input,
+            {
+              color: c.text,
+              borderColor: c.glassBorder,
+            },
+          ]}
+          placeholderTextColor={c.textFaint}
+          placeholder="Type a question…"
+          value={question}
+          onChangeText={setQuestion}
+          multiline
+          onSubmitEditing={handleAsk}
+        />
+
+        {/* Example chips */}
+        <View style={styles.chips}>
+          {EXAMPLES.map((ex) => (
+            <Pressable
+              key={ex}
+              onPress={() => setQuestion(ex)}
+              style={({ pressed }) => [
+                styles.chip,
+                {
+                  borderColor: c.glassBorder,
+                  backgroundColor: c.accentSoft,
+                  opacity: pressed ? 0.7 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.chipText, { color: c.accent }]}>{ex}</Text>
+            </Pressable>
+          ))}
         </View>
+
+        {/* Ask button */}
+        <Pressable
+          onPress={handleAsk}
+          disabled={loading || !question.trim()}
+          style={({ pressed }) => [
+            styles.askBtn,
+            {
+              backgroundColor: loading || !question.trim() ? c.textFaint : c.accent,
+              opacity: pressed ? 0.8 : 1,
+            },
+          ]}
+        >
+          <Text style={styles.askBtnText}>
+            {loading ? "Thinking…" : "Ask →"}
+          </Text>
+        </Pressable>
+      </GlassCard>
+
+      {loading && (
+        <ActivityIndicator style={{ marginTop: 24 }} color={c.accent} size="large" />
+      )}
+
+      {answer && (
+        <Animated.View
+          style={{
+            opacity: answerAnim,
+            transform: [
+              {
+                translateY: answerAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [20, 0],
+                }),
+              },
+            ],
+          }}
+        >
+          <GlassCard style={styles.answerCard}>
+            <Text style={[styles.answerText, { color: c.text }]}>{answer}</Text>
+            {sources.length > 0 && (
+              <Text style={[styles.sourcesText, { color: c.textFaint }]}>
+                Sources: {sources.join(", ")}
+              </Text>
+            )}
+          </GlassCard>
+        </Animated.View>
       )}
     </ScrollView>
   );
 }
+
+const styles = StyleSheet.create({
+  scroll:      { backgroundColor: "transparent" },
+  content:     { padding: 16, paddingBottom: 32 },
+  title:       { fontSize: 20, fontWeight: "700", marginBottom: 2 },
+  subtitle:    { fontSize: 12, marginBottom: 14 },
+  inputCard:   { padding: 16, marginBottom: 16 },
+  input: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 12,
+    padding: 12,
+    fontSize: 15,
+    minHeight: 80,
+    textAlignVertical: "top",
+    marginBottom: 12,
+  },
+  chips:       { flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 14 },
+  chip: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 20,
+    paddingVertical: 5,
+    paddingHorizontal: 12,
+  },
+  chipText:    { fontSize: 11 },
+  askBtn: {
+    borderRadius: 14,
+    paddingVertical: 13,
+    alignItems: "center",
+  },
+  askBtnText:  { color: "#fff", fontSize: 15, fontWeight: "700", letterSpacing: 0.3 },
+  answerCard:  { padding: 18 },
+  answerText:  { fontSize: 15, lineHeight: 23 },
+  sourcesText: { fontSize: 11, marginTop: 10 },
+});

@@ -1,13 +1,46 @@
 {
   "expo": {
-    "name": "Kenya Public Documents",
+    "name": "Haki",
     "slug": "kenya-docs-rag",
     "version": "1.0.0",
     "orientation": "portrait",
+    "icon": "./assets/logo.jpeg",
     "platforms": ["ios", "android", "web"],
+    "splash": {
+      "image": "./assets/logo.jpeg",
+      "resizeMode": "contain",
+      "backgroundColor": "#006600"
+    },
     "web": {
       "bundler": "metro",
-      "output": "single"
+      "output": "single",
+      "favicon": "./public/favicon.png",
+      "themeColor": "#006600",
+      "backgroundColor": "#0a0f0a",
+      "name": "Haki — Kenya Public Documents",
+      "shortName": "Haki",
+      "description": "Live feed, AI Q&A, and full-text access to Kenya's public government documents.",
+      "lang": "en",
+      "scope": "/",
+      "startUrl": "/"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "198185ae-d0c7-4bbe-86df-c12a81217e38"
+      }
+    },
+    "android": {
+      "package": "com.shady4pf.kenyadocsrag",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/logo.jpeg",
+        "backgroundColor": "#006600"
+      }
+    },
+    "ios": {
+      "bundleIdentifier": "com.shady4pf.kenyadocsrag",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
     }
   }
 }

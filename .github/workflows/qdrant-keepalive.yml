@@ -1,0 +1,16 @@
+# .github/workflows/qdrant-keepalive.yml
+name: Qdrant keepalive
+on:
+  schedule:
+    - cron: "0 12 * * 1"   # every Monday 12:00 UTC
+  workflow_dispatch:        # also allow manual trigger
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: List collections
+        run: |
+          curl --fail -s -o /dev/null \
+            -H "api-key: ${{ secrets.QDRANT_API_KEY }}" \
+            "${{ vars.QDRANT_URL }}/collections"   

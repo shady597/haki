@@ -340,8 +340,9 @@ export default function Feed({ onAskAbout }: Props) {
   const { followed } = useTopics();
 
   const load = () => {
+    // Keep the current cards on screen while refreshing; only the first
+    // load shows the full-screen spinner.
     setError(null);
-    setItems(null);
 
     const topicsParam = followed.length < 12
       ? followed.join(",")

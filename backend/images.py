@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import httpx
 
@@ -28,8 +28,11 @@ USER_AGENT = (
     "+https://github.com/your-org/haki) Kenya public-info aggregator"
 )
 TIMEOUT = 8
-CACHE_TTL_SECONDS = 6 * 3600
-MIN_WIDTH = 400
+CACHE_TTL_SECONDS = 24 * 3600
+MIN_WIDTH = 320
+# Cover photos are shown ~160 px tall, so a 500 px wide thumb is enough
+# and is about 5x smaller than the 960 px version.
+THUMB_SIZE = 480
 
 # Files that are not useful as a cover photo.
 _BAD_FILE = re.compile(
@@ -78,7 +81,7 @@ def _lookup(query: str) -> str | None:
             "redirects": 1,
             "prop": "pageimages",
             "piprop": "thumbnail",
-            "pithumbsize": 800,
+            "pithumbsize": THUMB_SIZE,
         })
         pages = list(data.get("query", {}).get("pages", {}).values())
         if pages and not pages[0].get("missing"):
@@ -95,7 +98,7 @@ def _lookup(query: str) -> str | None:
             "gsrlimit": 5,
             "prop": "pageimages",
             "piprop": "thumbnail",
-            "pithumbsize": 800,
+            "pithumbsize": THUMB_SIZE,
         })
         pages = sorted(
             data.get("query", {}).get("pages", {}).values(),
@@ -127,13 +130,25 @@ def find_image(query: str) -> str | None:
     return url
 
 
-def find_images(queries: list[str]) -> list[str | None]:
-    """Resolve many queries in parallel. Duplicate queries cost one request."""
+def find_images(queries: list[str], timeout: float = 6.0) -> list[str | None]:
+    """Resolve many queries in parallel. Duplicate queries cost one request.
+
+    Waits at most `timeout` seconds in total. Queries that are not ready get
+    None now and are tried again on the next feed refresh.
+    """
     unique = list(dict.fromkeys(q.strip() for q in queries if q and q.strip()))
     if not unique:
         return [None] * len(queries)
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = dict(zip(unique, pool.map(find_image, unique)))
+    results: dict[str, str | None] = {}
+    pool = ThreadPoolExecutor(max_workers=8)
+    futures = {pool.submit(find_image, q): q for q in unique}
+    done, _ = wait(futures, timeout=timeout)
+    for future in done:
+        try:
+            results[futures[future]] = future.result()
+        except Exception:
+            pass
+    pool.shutdown(wait=False, cancel_futures=True)
     return [results.get((q or "").strip()) for q in queries]
 
 

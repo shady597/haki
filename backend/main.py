@@ -1,6 +1,9 @@
 import hashlib
+import json
 import logging
 import os
+import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -9,10 +12,12 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
-from rag import COLLECTION, client, embed_query, generate_answer, search_qdrant
+from rag import COLLECTION, client, embed_query, generate_answer, search_qdrant, stream_answer
 from images import fetch_image, find_images
 from scraper import (
     DB_PATH,
@@ -48,6 +53,15 @@ def _scheduled_scrape():
         logger.error("Scheduled scrape failed: %s", exc)
 
 
+def _warm_caches():
+    """Fill the Qdrant scroll and image caches before the first request."""
+    try:
+        feed(limit=20)
+        logger.info("Feed cache warm-up done")
+    except Exception as exc:
+        logger.warning("Feed cache warm-up failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db = get_db()
@@ -61,6 +75,8 @@ async def lifespan(app: FastAPI):
     )
     _scheduler.start()
     logger.info("Scrape scheduler started — interval %d h", SCRAPE_INTERVAL_HOURS)
+    # The first /feed call is slow (Qdrant scroll + images), so warm it now.
+    threading.Thread(target=_warm_caches, daemon=True, name="feed-warmup").start()
     yield
     _scheduler.shutdown(wait=False)
 
@@ -83,6 +99,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Compress JSON responses (feed, docs) to cut mobile download size.
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 DOCS_DIR = ROOT / "docs"
 MAX_SCROLL = 10000
@@ -109,7 +127,16 @@ class PushSubscription(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
-def scroll_all(with_payload: bool = True, query_filter: Filter | None = None):
+# Qdrant scroll over all points is slow (~5-35 s on a remote cluster), so the
+# full payload scroll is cached in memory. After it gets old, the cached copy
+# is served at once and refreshed in the background. Ingest clears it.
+_SCROLL_CACHE_TTL = 900
+_scroll_cache: tuple[float, list] | None = None
+_scroll_lock = threading.Lock()
+_scroll_refreshing = False
+
+
+def _scroll_points(with_payload: bool, query_filter: Filter | None = None):
     try:
         points, _ = client.scroll(
             COLLECTION,
@@ -119,7 +146,39 @@ def scroll_all(with_payload: bool = True, query_filter: Filter | None = None):
         )
         return points
     except Exception:
+        return None
+
+
+def _refresh_scroll_cache():
+    global _scroll_cache, _scroll_refreshing
+    try:
+        points = _scroll_points(True)
+        if points is not None:
+            _scroll_cache = (time.time(), points)
+    finally:
+        with _scroll_lock:
+            _scroll_refreshing = False
+
+
+def scroll_all(with_payload: bool = True, query_filter: Filter | None = None):
+    global _scroll_cache, _scroll_refreshing
+    cacheable = with_payload and query_filter is None
+    if cacheable and _scroll_cache:
+        age = time.time() - _scroll_cache[0]
+        if age < _SCROLL_CACHE_TTL:
+            return _scroll_cache[1]
+        # Serve the old copy now and refresh it in the background.
+        with _scroll_lock:
+            if not _scroll_refreshing:
+                _scroll_refreshing = True
+                threading.Thread(target=_refresh_scroll_cache, daemon=True, name="scroll-refresh").start()
+        return _scroll_cache[1]
+    points = _scroll_points(with_payload, query_filter)
+    if points is None:
         return []
+    if cacheable:
+        _scroll_cache = (time.time(), points)
+    return points
 
 
 # In-memory cache: headline -> image search phrase. Not stored in the DB,
@@ -171,10 +230,50 @@ async def ask(q: Question):
     return {"answer": answer, "sources": sources}
 
 
+@app.post("/ask/stream")
+async def ask_stream(q: Question):
+    """Same as /ask, but sends the answer as Server-Sent Events.
+
+    Events: {type:"sources", sources:[...]}, then {type:"delta", text}, then
+    {type:"done"}. Errors come as {type:"error", message}.
+    """
+
+    def event(payload: dict) -> str:
+        return f"data: {json.dumps(payload)}\n\n"
+
+    async def generate():
+        try:
+            qvec = await embed_query(q.question)
+            hits = await search_qdrant(qvec, top_k=5)
+            context = "\n\n".join(h.payload["text"] for h in hits)
+            sources = list(dict.fromkeys(h.payload["source"] for h in hits))
+            yield event({"type": "sources", "sources": sources})
+            async for piece in stream_answer(q.question, context):
+                yield event({"type": "delta", "text": piece})
+            yield event({"type": "done"})
+        except Exception as exc:
+            logger.error("ask_stream failed: %s", exc)
+            yield event({"type": "error", "message": "Answer generation unavailable"})
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            # Skip gzip so each piece reaches the app at once.
+            "Content-Encoding": "identity",
+        },
+    )
+
+
 @app.post("/ingest")
 def ingest(only: str | None = None):
+    global _scroll_cache
     from ingest import ingest_all
     n = ingest_all(only=only)
+    with _scroll_lock:
+        _scroll_cache = None  # new chunks: drop the cached scroll
     return {"chunks_ingested": n}
 
 
@@ -266,7 +365,7 @@ def feed_image(url: str):
     return Response(
         content=content,
         media_type=ctype,
-        headers={"Cache-Control": "private, max-age=3600"},
+        headers={"Cache-Control": "private, max-age=86400"},
     )
 
 
@@ -300,7 +399,7 @@ def feed_weekly_digest():
     db = get_db()
     store_weekly_digest(db, summary, len(items))
     db.close()
-    return {"summary": summary, "item_count": len(items), "generated_at": int(__import__("time").time())}
+    return {"summary": summary, "item_count": len(items), "generated_at": int(time.time())}
 
 
 # ---------------------------------------------------------------------------

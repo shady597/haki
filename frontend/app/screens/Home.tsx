@@ -10,7 +10,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { askQuestion } from "../api";
+import { askQuestionStream } from "../api";
 import { useTheme } from "../ThemeContext";
 import { colors } from "../theme";
 import GlassCard from "../GlassCard";
@@ -49,22 +49,17 @@ export default function Home({ initialQuestion }: Props) {
     if (q) setQuestion(q);
     handleAskRef.current = handleAsk;
     setLoading(true);
-    setAnswer(null);
+    setAnswer("");
     setSources([]);
-    answerAnim.setValue(0);
+    answerAnim.setValue(1);
     try {
-      const result = await askQuestion(qText);
-      setAnswer(result.answer);
-      setSources(result.sources);
-      Animated.timing(answerAnim, {
-        toValue: 1,
-        duration: 500,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }).start();
+      await askQuestionStream(qText, (ev) => {
+        if (ev.type === "sources") setSources(ev.sources);
+        else if (ev.type === "delta") setAnswer((prev) => (prev ?? "") + ev.text);
+        else if (ev.type === "error") setAnswer(`Error: ${ev.message}`);
+      });
     } catch (e: any) {
       setAnswer(`Error: ${e.message}`);
-      answerAnim.setValue(1);
     } finally {
       setLoading(false);
     }
@@ -137,7 +132,7 @@ export default function Home({ initialQuestion }: Props) {
         </Pressable>
       </GlassCard>
 
-      {loading && (
+      {loading && !answer && (
         <ActivityIndicator style={{ marginTop: 24 }} color={c.accent} size="large" />
       )}
 
@@ -156,7 +151,9 @@ export default function Home({ initialQuestion }: Props) {
           }}
         >
           <GlassCard style={styles.answerCard}>
-            <Text style={[styles.answerText, { color: c.text }]}>{answer}</Text>
+            <Text style={[styles.answerText, { color: c.text }]}>
+              {answer}{loading ? " ▍" : ""}
+            </Text>
             {sources.length > 0 && (
               <Text style={[styles.sourcesText, { color: c.textFaint }]}>
                 Sources: {sources.join(", ")}

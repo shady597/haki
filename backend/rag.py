@@ -38,22 +38,41 @@ async def search_qdrant(vec: list[float], top_k: int = 5):
     ).points
 
 
+def _answer_messages(question: str, context: str) -> list[dict]:
+    return [
+        {
+            "role": "system",
+            "content": (
+                "Answer the question using ONLY the provided context. "
+                "Cite the source document. If the answer isn't in the "
+                "context, say so."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Context:\n{context}\n\nQuestion: {question}",
+        },
+    ]
+
+
 async def generate_answer(question: str, context: str) -> str:
     resp = await llm.chat.completions.create(
         model=CHAT_MODEL,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Answer the question using ONLY the provided context. "
-                    "Cite the source document. If the answer isn't in the "
-                    "context, say so."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Context:\n{context}\n\nQuestion: {question}",
-            },
-        ],
+        messages=_answer_messages(question, context),
     )
     return resp.choices[0].message.content
+
+
+async def stream_answer(question: str, context: str):
+    """Yield answer text pieces as the model writes them."""
+    stream = await llm.chat.completions.create(
+        model=CHAT_MODEL,
+        messages=_answer_messages(question, context),
+        stream=True,
+    )
+    async for chunk in stream:
+        if not chunk.choices:
+            continue
+        piece = chunk.choices[0].delta.content
+        if piece:
+            yield piece

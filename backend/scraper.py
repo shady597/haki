@@ -494,6 +494,7 @@ def generate_image_queries(facts: list[str], model: str | None = None) -> list[s
             ],
             max_tokens=60 + 20 * len(facts),
             temperature=0.3,
+            timeout=10,  # never hold up /feed for long
         )
         raw = resp.choices[0].message.content or ""
         raw = raw.strip()

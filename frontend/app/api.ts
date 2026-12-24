@@ -120,6 +120,57 @@ export function askQuestion(question: string): Promise<AskResponse> {
   return postJson<AskResponse>("/ask", { question });
 }
 
+export type AskStreamEvent =
+  | { type: "sources"; sources: string[] }
+  | { type: "delta"; text: string }
+  | { type: "done" }
+  | { type: "error"; message: string };
+
+/**
+ * Ask a question and show the answer as it is written.
+ * Reads the Server-Sent Events from POST /ask/stream with XHR, which works
+ * on web and on React Native. Resolves when the stream ends.
+ */
+export function askQuestionStream(
+  question: string,
+  onEvent: (ev: AskStreamEvent) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_URL}/ask/stream`);
+    xhr.setRequestHeader("Content-Type", "application/json");
+
+    let seen = 0;
+    let buffer = "";
+
+    const pump = () => {
+      buffer += xhr.responseText.slice(seen);
+      seen = xhr.responseText.length;
+      let cut = buffer.indexOf("\n\n");
+      while (cut !== -1) {
+        const block = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          try {
+            onEvent(JSON.parse(line.slice(5).trim()) as AskStreamEvent);
+          } catch {}
+        }
+        cut = buffer.indexOf("\n\n");
+      }
+    };
+
+    xhr.onprogress = pump;
+    xhr.onload = () => {
+      pump();
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else reject(new Error(`API error: ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("Network error"));
+    xhr.send(JSON.stringify({ question }));
+  });
+}
+
 export function explainItem(text: string, fact: string): Promise<ExplainResponse> {
   return postJson<ExplainResponse>("/feed/explain", { text, fact });
 }

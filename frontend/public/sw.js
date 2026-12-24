@@ -55,6 +55,8 @@ self.addEventListener("fetch", (event) => {
   // Skip non-GET and cross-origin chrome-extension requests
   if (request.method !== "GET") return;
   if (url.protocol === "chrome-extension:") return;
+  // Streamed answers must go straight to the network, never through a cache.
+  if (url.pathname === "/ask/stream") return;
 
   // API calls → network-first, cache fallback
   const isApiCall =

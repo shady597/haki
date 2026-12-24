@@ -7,16 +7,18 @@ from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 from rag import COLLECTION, client, embed_query, generate_answer, search_qdrant
+from images import fetch_image, find_images
 from scraper import (
     DB_PATH,
     SCRAPE_INTERVAL_HOURS,
     explain_item,
+    generate_image_queries,
     generate_weekly_digest,
     get_db,
     get_weekly_digest,
@@ -120,6 +122,36 @@ def scroll_all(with_payload: bool = True, query_filter: Filter | None = None):
         return []
 
 
+# In-memory cache: headline -> image search phrase. Not stored in the DB,
+# so images stay as temporary as the headlines.
+_image_query_cache: dict[str, str] = {}
+
+
+def attach_images(items: list[dict]) -> None:
+    """Add a temporary `image_url` to each feed item when a photo is found."""
+    missing = [it for it in items if not it.get("image_query") and it.get("fact")]
+    to_generate = [
+        it["fact"] for it in missing if it["fact"] not in _image_query_cache
+    ]
+    if to_generate:
+        try:
+            queries = generate_image_queries(to_generate)
+            for fact, query in zip(to_generate, queries):
+                _image_query_cache[fact] = query
+        except Exception as exc:
+            logger.warning("Image query generation failed: %s", exc)
+    for it in missing:
+        it["image_query"] = _image_query_cache.get(it["fact"], "")
+
+    try:
+        urls = find_images([it.get("image_query", "") for it in items])
+    except Exception as exc:
+        logger.warning("Image lookup failed: %s", exc)
+        urls = [None] * len(items)
+    for it, url in zip(items, urls):
+        it["image_url"] = url or ""
+
+
 # ---------------------------------------------------------------------------
 # Endpoints — Ask / RAG
 # ---------------------------------------------------------------------------
@@ -181,7 +213,9 @@ def feed(limit: int = 20, scraped_only: bool = False, topics: str = ""):
             break
 
     if scraped_only:
-        return scraped_rows[:limit]
+        rows = scraped_rows[:limit]
+        attach_images(rows)
+        return rows
 
     scraped_slots = min(len(scraped_rows), limit // 2)
     qdrant_slots = limit - scraped_slots
@@ -216,7 +250,24 @@ def feed(limit: int = 20, scraped_only: bool = False, topics: str = ""):
         if len(merged) < limit and qi < len(qdrant_rows):
             merged.append(qdrant_rows[qi])
             qi += 1
+    attach_images(merged)
     return merged
+
+
+@app.get("/feed/image")
+def feed_image(url: str):
+    """Proxy a cover photo from Wikimedia so the app always gets it."""
+    try:
+        content, ctype = fetch_image(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Image fetch failed") from exc  # noqa: BLE001
+    return Response(
+        content=content,
+        media_type=ctype,
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @app.post("/feed/explain")

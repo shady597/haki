@@ -395,9 +395,10 @@ the passage (use [] if SKIP):
 {topic_list}
 
   "image_query" — A short 2-5 word image search phrase that would surface a \
-relevant photo (e.g. "Kenya parliament building", "William Ruto summit", \
-"Nairobi market cost of living", "KRA tax office Kenya"). \
-Match the most visually specific entity in the passage. Empty string if SKIP.
+relevant photo (e.g. "Parliament Buildings Kenya", "William Ruto summit", \
+"Nairobi market cost of living", "Kenya Revenue Authority"). \
+Prefer a named person, building, institution or place from the passage. \
+Empty string if SKIP.
 
 Examples of good responses:
 {{"fact":"KRA raises fuel levy Ksh 5 per litre from January","topics":["taxes","cost"],"image_query":"KRA Kenya tax office"}}
@@ -452,6 +453,59 @@ def generate_enrichments_batch(passages: list[str], model: str) -> list[dict]:
         results.append(parsed)
         time.sleep(0.15)
     return results
+
+
+# ---------------------------------------------------------------------------
+# Image query generation for items without one (e.g. document headlines)
+# ---------------------------------------------------------------------------
+
+IMAGE_QUERY_PROMPT = """\
+You pick cover-photo search phrases for news headlines about Kenya.
+
+For each numbered headline, give a short 2-5 word English search phrase that \
+would find a real photo of the most visually specific thing mentioned: a person, \
+building, institution, place or event. Prefer a named person, place or \
+institution (e.g. "William Ruto", "Parliament Buildings Kenya", \
+"Supreme Court of Kenya", "Nairobi skyline"). Use an empty string "" if no \
+relevant photo is likely to exist.
+
+Respond with ONLY a JSON object (no markdown, no code fences) that maps each \
+number as a string to its phrase, e.g. {{"0": "William Ruto", "1": ""}}.
+
+Headlines:
+{headlines}"""
+
+
+def generate_image_queries(facts: list[str], model: str | None = None) -> list[str]:
+    """Return one image search phrase per headline ('' when not applicable)."""
+    if not facts:
+        return []
+    m = model or SCRAPER_MODEL
+    client = _llm_client()
+    numbered = "\n".join(f"{i}. {fact}" for i, fact in enumerate(facts))
+    try:
+        resp = client.chat.completions.create(
+            model=m,
+            messages=[
+                {
+                    "role": "user",
+                    "content": IMAGE_QUERY_PROMPT.format(headlines=numbered),
+                }
+            ],
+            max_tokens=60 + 20 * len(facts),
+            temperature=0.3,
+        )
+        raw = resp.choices[0].message.content or ""
+        raw = raw.strip()
+        raw = re.sub(r"^```[a-z]*\n?", "", raw)
+        raw = re.sub(r"\n?```$", "", raw)
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return [""] * len(facts)
+        return [str(data.get(str(i), "") or "").strip() for i in range(len(facts))]
+    except Exception as exc:
+        logger.warning("Image query generation failed: %s", exc)
+        return [""] * len(facts)
 
 
 # ---------------------------------------------------------------------------

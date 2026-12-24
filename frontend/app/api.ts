@@ -51,6 +51,7 @@ export type FeedItem = {
   is_scraped?: boolean;
   topics?: string[];       // assigned by backend
   image_query?: string;    // search term for header image
+  image_url?: string;      // temporary cover photo resolved per feed load
 };
 
 export type DocInfo = {
@@ -127,6 +128,11 @@ export function fetchWeeklyDigest(): Promise<WeeklyDigest> {
   return getJson<WeeklyDigest>("/feed/weekly-digest");
 }
 
+/** Backend proxy URL for a cover photo. Nothing is stored; it loads with the feed. */
+export function feedImageUrl(url: string): string {
+  return `${API_URL}/feed/image?url=${encodeURIComponent(url)}`;
+}
+
 export function listDocuments(): Promise<DocInfo[]> {
   return getJson<DocInfo[]>("/docs");
 }
@@ -139,11 +145,3 @@ export function subscribePush(subscription: PushSubscriptionJSON): Promise<PushS
   return postJson<PushSubscribeResponse>("/push/subscribe", subscription);
 }
 
-/**
- * Returns an Unsplash Source URL for a topic image — no API key needed,
- * works as an <Image> src directly. Falls back gracefully if the fetch fails.
- */
-export function topicImageUrl(query: string): string {
-  const encoded = encodeURIComponent(query);
-  return `https://source.unsplash.com/800x400/?${encoded},kenya`;
-}

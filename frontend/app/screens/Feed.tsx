@@ -17,13 +17,13 @@ import {
   FeedItem,
   ExplainResponse,
   WeeklyDigest,
+  feedImageUrl,
   fetchFeed,
   fetchWeeklyDigest,
   explainItem,
   itemId,
   prettyName,
   readingTime,
-  topicImageUrl,
 } from "../api";
 import { useTheme } from "../ThemeContext";
 import { colors } from "../theme";
@@ -188,9 +188,7 @@ function FeedCard({
 
   const sourceLabel = item.is_scraped ? item.source : prettyName(item.source);
   const mins = readingTime(item.text);
-  const imageUrl = item.image_query && !imgError
-    ? topicImageUrl(item.image_query)
-    : null;
+  const imageUrl = item.image_url && !imgError ? feedImageUrl(item.image_url) : null;
 
   // Topic labels for this item
   const topicLabels = (item.topics ?? [])
